@@ -43,7 +43,7 @@ func inspectLaunchConfig(t *testing.T, f *os.File) linux.Config {
 func TestSandboxLifecycleRequiresReady(t *testing.T) {
 	for _, mode := range []string{"success", "exec-error", "early-exit", "missing-exit"} {
 		t.Run(mode, func(t *testing.T) {
-			w, err := workload.New("sandbox-"+mode, workload.Spec{Command: "/bin/sh", Args: []string{"-c", "exit 42"}, Env: []string{"SECRET=not-for-audit"}})
+			w, err := workload.New("sandbox-"+mode, testSpec(workload.Spec{Command: "/bin/sh", Args: []string{"-c", "exit 42"}, Env: []string{"SECRET=not-for-audit"}}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -211,7 +211,7 @@ func TestRootfsRejectsHostMountReferences(t *testing.T) {
 func TestRejectUntrustedLauncher(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "launcher")
 	os.WriteFile(p, []byte("#!/bin/sh\n"), 0755)
-	if _, err := New(Config{CgroupRoot: "/unused", Sandbox: &SandboxConfig{Launcher: p}}); err == nil {
+	if _, err := New(Config{CgroupRoot: "/sys/fs/cgroup/test", Host: passingHost(), Sandbox: &SandboxConfig{Launcher: p}}); err == nil || !strings.Contains(err.Error(), "root-owned") {
 		t.Fatal("untrusted launcher accepted")
 	}
 }
@@ -233,14 +233,14 @@ func TestCleanupFailureIsAuditedAndFailsWorkload(t *testing.T) {
 				g.removeErr = errors.New("remove failure")
 			}
 			var events []audit.Event
-			rt := &Runtime{cgroups: faultBackend{g}, cleanupTimeout: time.Second, audit: audit.SinkFunc(func(e audit.Event) { events = append(events, e) }),
+			rt := &Runtime{guard: testGuard(), cgroups: faultBackend{g}, cleanupTimeout: time.Second, audit: audit.SinkFunc(func(e audit.Event) { events = append(events, e) }),
 				execute: func(_ context.Context, req runner.Request) (runner.Result, error) {
 					if err := req.Hooks.OnStarted(1); err != nil {
 						return runner.Result{}, err
 					}
 					return runner.Result{ExitCode: 0}, nil
 				}}
-			w, _ := workload.New("cleanup-failure", workload.Spec{Command: "/bin/true"})
+			w, _ := workload.New("cleanup-failure", testSpec(workload.Spec{Command: "/bin/true"}))
 			_, err := rt.Run(context.Background(), w)
 			if err == nil || w.State() != workload.StateFailed {
 				t.Fatalf("state=%s err=%v", w.State(), err)
@@ -271,7 +271,7 @@ func TestSandboxBootstrapPreparationFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt.sandbox = &SandboxConfig{Launcher: "/trusted/launcher", RootfsBase: base, StartupTimeout: time.Second, Files: files}
-			spec := workload.Spec{Command: "/bin/sh"}
+			spec := testSpec(workload.Spec{Command: "/bin/sh"})
 			if mode == "invalid-config" {
 				spec.Command = "/bin/unapproved"
 			}

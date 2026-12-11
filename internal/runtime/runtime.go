@@ -11,6 +11,7 @@ import (
 
 	"github.com/Oreki0504/AgentGuard/internal/audit"
 	"github.com/Oreki0504/AgentGuard/internal/cgroupv2"
+	"github.com/Oreki0504/AgentGuard/internal/hostcheck"
 	"github.com/Oreki0504/AgentGuard/internal/runner"
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
 	"github.com/Oreki0504/AgentGuard/internal/workload"
@@ -52,9 +53,17 @@ type Config struct {
 	CgroupRoot     string
 	CleanupTimeout time.Duration
 	Audit          audit.Sink
+
+	// Baseline and Admission are trusted operator configuration. Zero
+	// fields use defaults derived from the host's effective capacity.
+	Baseline  Baseline
+	Admission Admission
+	// Host measures host resources; nil probes the real host.
+	Host HostProbe
 }
 
 type Runtime struct {
+	guard          *guard
 	openBootstrap  func() (*os.File, error)
 	sandbox        *SandboxConfig
 	cgroups        cgroupBackend
@@ -98,6 +107,17 @@ func (r *Runtime) Run(
 	)
 
 	spec := w.Spec()
+
+	// Security baseline and admission run before any resource exists.
+	if err := r.guard.admit(spec); err != nil {
+		var rejected *RejectedError
+		if errors.As(err, &rejected) {
+			r.recordEvent(audit.Event{Type: audit.EventWorkloadRejected, WorkloadID: w.ID(),
+				Reason: rejected.Reason, Detail: rejected.Detail})
+		}
+		return runner.Result{ExitCode: -1}, r.failPreparing(w, nil, err)
+	}
+
 	var rootfs *rootfsAllocation
 	var session *linux.Session
 
@@ -373,6 +393,30 @@ func New(config Config) (*Runtime, error) {
 	if config.CgroupRoot == "" {
 		return nil, fmt.Errorf("cgroup root must not be empty")
 	}
+	// The host minimum is checked before anything else is initialized.
+	host := config.Host
+	if host == nil {
+		host = realHost{env: hostcheck.DefaultEnv()}
+	}
+	cgroupRoot, err := hostcheck.ResolveCgroupRoot(hostcheck.Env{}, config.CgroupRoot)
+	if err != nil {
+		return nil, err
+	}
+	capacity, err := host.Capacity(cgroupRoot)
+	if err != nil {
+		return nil, fmt.Errorf("measure host capacity: %w", err)
+	}
+	if err := capacity.Check(hostcheck.DefaultMinimum); err != nil {
+		return nil, err
+	}
+	baseline, err := resolveBaseline(config.Baseline, capacity)
+	if err != nil {
+		return nil, fmt.Errorf("invalid baseline: %w", err)
+	}
+	admission, err := resolveAdmission(config.Admission)
+	if err != nil {
+		return nil, fmt.Errorf("invalid admission: %w", err)
+	}
 
 	auditSink := config.Audit
 	if auditSink == nil {
@@ -411,10 +455,12 @@ func New(config Config) (*Runtime, error) {
 	}
 
 	return &Runtime{
+		guard: &guard{cgroupRoot: cgroupRoot, host: host,
+			baseline: baseline, admission: admission},
 		openBootstrap: func() (*os.File, error) { return linux.OpenTrustedExecutable(linux.BootstrapPath) },
 		sandbox:       sandbox,
 		cgroups: linuxCgroupBackend{
-			root: config.CgroupRoot,
+			root: cgroupRoot,
 		},
 		execute:        runner.Run,
 		cleanupTimeout: cleanupTimeout,
@@ -541,6 +587,22 @@ func (r *Runtime) failPreparing(
 	}
 
 	return errors.Join(errs...)
+}
+
+// Baseline returns the effective per-workload ceilings.
+func (r *Runtime) Baseline() Baseline {
+	if r.guard == nil {
+		return Baseline{}
+	}
+	return r.guard.baseline
+}
+
+func (r *Runtime) recordEvent(event audit.Event) {
+	if r.audit == nil {
+		return
+	}
+	event.Time = time.Now()
+	r.audit.Record(event)
 }
 
 func (r *Runtime) record(

@@ -19,13 +19,13 @@ import (
 )
 
 func TestRequestFromSpec(t *testing.T) {
-	spec := workload.Spec{
+	spec := testSpec(workload.Spec{
 		Command:    "echo",
 		Args:       []string{"hello"},
 		WorkingDir: "/tmp",
 		Env:        []string{"KEY=value"},
 		Timeout:    5 * time.Second,
-	}
+	})
 
 	req := requestFromSpec(spec)
 
@@ -114,6 +114,7 @@ func newTestRuntime(
 	}
 
 	rt := &Runtime{
+		guard: testGuard(),
 		// Unit tests never exec this fixture or require a privileged installation.
 		openBootstrap:  func() (*os.File, error) { return os.Open("/usr/bin/dash") },
 		cgroups:        backend,
@@ -125,14 +126,14 @@ func newTestRuntime(
 }
 
 func TestRuntimeRunFinishesWorkload(t *testing.T) {
-	spec := workload.Spec{
+	spec := testSpec(workload.Spec{
 		Command: "/bin/true",
 		Resources: workload.ResourceSpec{
 			MemoryBytes:   64 * 1024 * 1024,
-			MaxProcesses:  16,
+			MaxTasks:      16,
 			CPUMilliCores: 500,
 		},
-	}
+	})
 
 	w, err := workload.New("test-workload", spec)
 	if err != nil {
@@ -146,6 +147,7 @@ func TestRuntimeRunFinishesWorkload(t *testing.T) {
 	}
 
 	rt := &Runtime{
+		guard:   testGuard(),
 		cgroups: backend,
 		execute: func(
 			ctx context.Context,
@@ -224,10 +226,10 @@ func TestRuntimeRunFinishesWorkload(t *testing.T) {
 func TestRuntimeRunNonZeroExitFinishesWorkload(t *testing.T) {
 	w, err := workload.New(
 		"test-nonzero",
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/bin/sh",
 			Args:    []string{"-c", "exit 42"},
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -239,6 +241,7 @@ func TestRuntimeRunNonZeroExitFinishesWorkload(t *testing.T) {
 	}
 
 	rt := &Runtime{
+		guard:   testGuard(),
 		cgroups: backend,
 		execute: func(
 			ctx context.Context,
@@ -279,10 +282,10 @@ func TestRuntimeRunNonZeroExitFinishesWorkload(t *testing.T) {
 func TestRuntimeRunTimeoutFailsWorkload(t *testing.T) {
 	w, err := workload.New(
 		"test-timeout",
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/bin/sleep",
 			Args:    []string{"10"},
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -294,6 +297,7 @@ func TestRuntimeRunTimeoutFailsWorkload(t *testing.T) {
 	}
 
 	rt := &Runtime{
+		guard:   testGuard(),
 		cgroups: backend,
 		execute: func(
 			ctx context.Context,
@@ -340,9 +344,9 @@ func TestRuntimeRunTimeoutFailsWorkload(t *testing.T) {
 func TestRuntimeRunStartFailureDoesNotMarkStarted(t *testing.T) {
 	w, err := workload.New(
 		"test-start-failure",
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/definitely/not/a/real/command",
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -354,6 +358,7 @@ func TestRuntimeRunStartFailureDoesNotMarkStarted(t *testing.T) {
 	}
 
 	rt := &Runtime{
+		guard:   testGuard(),
 		cgroups: backend,
 		execute: func(
 			ctx context.Context,
@@ -415,14 +420,14 @@ func TestRuntimeRunIntegration(t *testing.T) {
 
 	w, err := workload.New(
 		id,
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/bin/cat",
 			Args:    []string{"/proc/self/cgroup"},
 			Resources: workload.ResourceSpec{
-				MemoryBytes:  64 * 1024 * 1024,
-				MaxProcesses: 16,
+				MemoryBytes: 64 * 1024 * 1024,
+				MaxTasks:    16,
 			},
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -511,7 +516,7 @@ exec /bin/sleep 30
 
 	w, err := workload.New(
 		"escaped-descendant-test",
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/bin/sh",
 			Args: []string{
 				"-c",
@@ -521,10 +526,10 @@ exec /bin/sleep 30
 			},
 			Timeout: 1 * time.Second,
 			Resources: workload.ResourceSpec{
-				MemoryBytes:  64 * 1024 * 1024,
-				MaxProcesses: 16,
+				MemoryBytes: 64 * 1024 * 1024,
+				MaxTasks:    16,
 			},
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -682,9 +687,9 @@ func eventTypes(events []audit.Event) []audit.EventType {
 func TestRuntimeRecordsNormalLifecycleEvents(t *testing.T) {
 	w, err := workload.New(
 		"audit-normal",
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/bin/true",
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -737,10 +742,10 @@ func TestRuntimeRecordsNormalLifecycleEvents(t *testing.T) {
 func TestRuntimeRecordsTimeoutLifecycleEvents(t *testing.T) {
 	w, err := workload.New(
 		"audit-timeout",
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/bin/sleep",
 			Args:    []string{"10"},
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -803,9 +808,9 @@ func TestRuntimeRecordsTimeoutLifecycleEvents(t *testing.T) {
 func TestRuntimeReportsCleaningTransitionFailure(t *testing.T) {
 	w, err := workload.New(
 		"cleaning-transition-failure",
-		workload.Spec{
+		testSpec(workload.Spec{
 			Command: "/bin/true",
-		},
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)

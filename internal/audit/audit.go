@@ -13,6 +13,7 @@ const (
 	EventWorkloadFailed      EventType = "workload_failed"
 	EventSandboxFailed       EventType = "sandbox_failed"
 	EventCleanupFailed       EventType = "workload_cleanup_failed"
+	EventWorkloadRejected    EventType = "workload_rejected"
 )
 
 type Event struct {
@@ -22,6 +23,7 @@ type Event struct {
 
 	PID    int    `json:"pid,omitempty"`
 	Reason string `json:"reason,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 type Sink interface {

@@ -59,8 +59,8 @@ func main() {
 
 	timeout := runFlags.Duration(
 		"timeout",
-		0,
-		"execution timeout",
+		2*time.Minute,
+		"execution timeout (required in sandbox mode, at most 10m)",
 	)
 
 	if err := runFlags.Parse(os.Args[2:]); err != nil {
@@ -113,7 +113,7 @@ func main() {
 		}
 		w, newErr := workload.New(fmt.Sprintf("cli-%d-%d", os.Getpid(), time.Now().UnixNano()), workload.Spec{
 			Command: command, Args: args, WorkingDir: *workingDir, Env: env, Timeout: *timeout,
-			Resources: workload.ResourceSpec{MemoryBytes: *memory, MaxProcesses: *pids, CPUMilliCores: *cpu}})
+			Resources: workload.ResourceSpec{MemoryBytes: *memory, MaxTasks: *pids, CPUMilliCores: *cpu}})
 		if newErr != nil {
 			fmt.Fprintln(os.Stderr, newErr)
 			os.Exit(2)

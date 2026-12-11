@@ -152,7 +152,7 @@ func TestCreateCgroupIntegration(t *testing.T) {
 		name,
 		workload.ResourceSpec{
 			MemoryBytes:   64 * 1024 * 1024,
-			MaxProcesses:  16,
+			MaxTasks:      16,
 			CPUMilliCores: 500,
 		},
 	)
@@ -319,8 +319,8 @@ func TestKillAndWaitEmptyIntegration(t *testing.T) {
 		root,
 		name,
 		workload.ResourceSpec{
-			MemoryBytes:  64 * 1024 * 1024,
-			MaxProcesses: 16,
+			MemoryBytes: 64 * 1024 * 1024,
+			MaxTasks:    16,
 		},
 	)
 	if err != nil {
@@ -603,7 +603,7 @@ func TestProcessLimitIntegration(t *testing.T) {
 		root,
 		name,
 		workload.ResourceSpec{
-			MaxProcesses: maxProcesses,
+			MaxTasks: maxProcesses,
 		},
 	)
 	if err != nil {

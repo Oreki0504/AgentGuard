@@ -105,7 +105,7 @@ func TestBootstrapConfinedExec(t *testing.T) {
 			}
 			// Do not recursively remove, or release before confirmed empty.
 			group, err := cgroupv2.Create(root, fmt.Sprintf("phase2c-%d-%s", os.Getpid(), mode),
-				workload.ResourceSpec{MemoryBytes: 256 * 1024 * 1024, MaxProcesses: 128, CPUMilliCores: 1000})
+				workload.ResourceSpec{MemoryBytes: 256 * 1024 * 1024, MaxTasks: 128, CPUMilliCores: 1000})
 			if err != nil {
 				os.Remove(rootfs)
 				t.Fatal(err)

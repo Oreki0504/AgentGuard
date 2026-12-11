@@ -61,10 +61,10 @@ func Create(
 		}
 	}
 
-	if resources.MaxProcesses > 0 {
+	if resources.MaxTasks > 0 {
 		if err := writeControl(
 			filepath.Join(path, "pids.max"),
-			strconv.Itoa(resources.MaxProcesses),
+			strconv.Itoa(resources.MaxTasks),
 		); err != nil {
 			return nil, fmt.Errorf("set process limit: %w", err)
 		}

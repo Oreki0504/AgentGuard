@@ -16,8 +16,9 @@ type Spec struct {
 }
 
 type ResourceSpec struct {
-	MemoryBytes   int64
-	MaxProcesses  int
+	MemoryBytes int64
+	// MaxTasks bounds processes plus threads (cgroup pids.max).
+	MaxTasks      int
 	CPUMilliCores int
 }
 
@@ -31,8 +32,8 @@ func (s Spec) Validate() error {
 	if s.Resources.MemoryBytes < 0 {
 		return fmt.Errorf("memory limit must not be negative")
 	}
-	if s.Resources.MaxProcesses < 0 {
-		return fmt.Errorf("process limit must not be negative")
+	if s.Resources.MaxTasks < 0 {
+		return fmt.Errorf("task limit must not be negative")
 	}
 	if s.Resources.CPUMilliCores < 0 {
 		return fmt.Errorf("CPU limit must not be negative")

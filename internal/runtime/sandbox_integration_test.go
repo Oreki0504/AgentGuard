@@ -105,7 +105,7 @@ func runSandboxIntegration(t *testing.T, cfg Config, spec workload.Spec, mutate 
 
 func sandboxSpec(command string, args ...string) workload.Spec {
 	return workload.Spec{Command: command, Args: args, Timeout: 5 * time.Second,
-		Resources: workload.ResourceSpec{MemoryBytes: 128 * 1024 * 1024, MaxProcesses: 128, CPUMilliCores: 1000}}
+		Resources: workload.ResourceSpec{MemoryBytes: 128 * 1024 * 1024, MaxTasks: 128, CPUMilliCores: 1000}}
 }
 
 func TestSandboxExecutionIntegration(t *testing.T) {
