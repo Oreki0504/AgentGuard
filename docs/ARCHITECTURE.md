@@ -392,42 +392,50 @@ A Workload is not the same as:
 
 ## 12. Workload Lifecycle
 
-A Workload has an explicit lifecycle.
+A Workload has an explicit, irreversible lifecycle. The Task lifecycle is
+implemented; Service states (ACTIVE, STOPPED, EXPIRED) are reserved.
 
 ```text
-PREPARING
-    |
-    +---- setup failure --------> CLEANING --------> FAILED
-    |
-    v
-RUNNING
-    |
-    +---- process exit --------------------------+
-    |                                            |
-    +---- timeout / explicit kill /              |
-    |     runtime-control failure                |
-    |                 |                          |
-    |                 v                          |
-    |            TERMINATING                     |
-    |                 |                          |
-    +-----------------+--------------------------+
-                      |
-                      v
-                   CLEANING
-                      |
-              +-------+-------+
-              |               |
-       cleanup success   cleanup failure
-              |               |
-              v               v
-           FINISHED         FAILED
+CREATED -> VALIDATING --rejected--> FAILED          (no resources exist yet)
+               |
+               v
+           PREPARING ---prepare failure / cancel---> CLEANING
+               |
+               v
+           STARTING ----startup failure / cancel / deadline---> STOPPING
+               |
+               v  READY (kernel-confirmed guest exec)
+            RUNNING ----guest exited, no descendants---------> CLEANING
+               |   \---deadline / cancel / OOM / supervisor failure---> STOPPING
+               |
+               v  guest exited, descendants alive (on_guest_exit=wait)
+            DRAINING ---all descendants exited---------------> CLEANING
+                   \----deadline (drain_timeout) / cancel----> STOPPING
+
+STOPPING (SIGTERM, termination_grace, cgroup.kill) -> CLEANING -> FINISHED | FAILED
 ```
 
+Rules:
+
+- Rejection happens in VALIDATING, before any resource exists, and is the
+  only path that skips CLEANING. Every later failure passes through CLEANING,
+  and resources are released only after the cgroup reports `populated 0`.
+- STOPPING is irreversible. A guest exit observed while stopping only records
+  the exit code.
+- The deadline (`timeout`) is measured from the start of the run. DRAINING
+  never extends it.
+- Under `on_guest_exit=terminate`, leftover descendants are stopped as soon
+  as the guest exits; that run ends FINISHED with reason `guest_exited`.
+- A non-zero guest exit is still FINISHED. Terminal states carry a reason
+  (`timeout`, `drain_timeout`, `canceled`, `oom_killed`, `launcher_lost`,
+  `rejected_baseline`, `cleanup_failed`, ...) and results report
+  `GuestExited`, `DescendantsKilled` and the guest exit code separately.
+- Reasons are assigned from causal evidence once the cgroup is empty, not by
+  a fixed priority. OOM is the cause only if the workload's `oom_kill` or
+  `oom_group_kill` counters rose above their creation-time baseline before
+  AgentGuard decided to stop it.
+
 A denied ToolRequest does not create a Workload.
-
-Once runtime resources have been created, failure paths must pass through cleanup before reaching a terminal state. A process exit may still carry a non-zero exit code; terminal Workload state and process result should remain distinguishable.
-
-The exact state model may evolve during implementation.
 
 ---
 
@@ -529,6 +537,32 @@ Examples:
 - Workload-wide lifecycle control.
 
 The WorkloadSpec builder must preserve these mandatory properties.
+
+The Runtime enforces the baseline in code (`internal/runtime/baseline.go`):
+
+- **Host minimum.** `runtime.New` measures the host before initializing
+  anything and refuses to start below 4 GB effective memory (checked as
+  3.5 GiB), 1 vCPU and 512 PIDs. Effective values follow cgroup v2 limits
+  from the delegated root up to the mount (`memory.max`, `cpu.max`,
+  `cpuset.cpus.effective`, CPU affinity, `pids.max`), bounded by MemTotal,
+  `pid_max` and `threads-max`.
+- **Mandatory per-run limits.** Every Spec needs a timeout, memory, task
+  (processes plus threads) and CPU limit within the configured ceilings:
+  `max_timeout` (default and hard maximum 10m), `max_memory` (default
+  `min(4 GiB, effective memory - host_reserve)`), `max_tasks` (16-1024),
+  `max_cpu` (effective CPUs). Ceilings the host cannot honor are errors and
+  are never silently lowered.
+- **Admission.** Startup depends only on static capacity. Current headroom
+  (MemAvailable, `memory.current`, `pids.current`; swap not counted) only
+  decides whether a new run is admitted: it is rejected while free memory is
+  below `min_free_memory` (default 512 MiB) or too few PIDs remain.
+  Admission is best effort; per-workload `memory.max` and the delegated
+  root's own limits are the hard bounds.
+- **Group OOM kill.** Every workload cgroup sets `memory.oom.group=1`, and
+  its `memory.events` must be zero at creation.
+
+Ceilings, defaults, admission and lifecycle settings come from the user's
+configuration file (see the README); command-line flags cannot raise limits.
 
 ---
 
@@ -634,19 +668,36 @@ and default-deny seccomp before Guest exec. Other Go runtime threads remain part
 of the trusted PID1; the thread-local drop does not imply that the entire Go
 process has lost its privileges. See [the Bootstrap contract](BOOTSTRAP.md).
 
-Versioned, bounded READY/ERROR/EXIT frames travel over dedicated descriptors.
+Versioned, bounded READY/GUEST_EXITED/EXIT/ERROR frames travel over dedicated descriptors.
 The parent-to-Runtime and init-to-parent channels are independent. `OnStarted`
 only means the host launcher exists; `OnReady` advances the Workload to RUNNING
 after PID1 verifies the expected Guest PTRACE_EVENT_EXEC, matches its former
 TID and successfully detaches/resumes it. Bootstrap's initial exec stop is a
-separate event and cannot produce READY. The outer contract is version 2;
+separate event and cannot produce READY. The outer contract is version 3
+(adding GUEST_EXITED, EXIT.descendants_killed and the guest-exit policy);
 mixed-version components fail closed. EOF is always a protocol failure when a
 required message has not been received. A guest nonzero exit is a normal
 FINISHED result, while launcher/init failure is FAILED.
 
 After confirmation, the same PID1 reaper forwards signals and reaps all children,
-including adopted orphans. It remains alive until all descendants exit and
-retains the main command's status. There is no second tracer or reaper.
+including adopted orphans. When the guest exits and no descendants remain,
+PID1 sends EXIT at once. Otherwise it sends GUEST_EXITED once and either keeps
+reaping until the namespace is empty (`wait`) or stops the descendants with
+SIGTERM, the grace period and SIGKILL (`terminate`). ECHILD proves the
+namespace is empty. `kill(-1)` is used only when running as namespace PID 1.
+There is no second tracer or reaper.
+
+On deadline or cancellation the Runtime sends SIGTERM to the launcher, which
+forwards it to PID1, waits up to `termination_grace` (default 1s) for the
+cgroup to empty, then writes `cgroup.kill`.
+
+Parent death propagates without the Runtime: the outer launcher and PID1
+each arm `PR_SET_PDEATHSIG(SIGKILL)` themselves after exec and then check a
+lifeline pipe whose only writer is their parent. A parent-set signal cannot
+be used: the AppArmor transition into `agentguard-launcher` is a secure exec,
+which clears `pdeath_signal`, and Go's `SysProcAttr.Pdeathsig` kills a
+`CLONE_NEWPID` child that sees `getppid() == 0`. Killing the Runtime process
+therefore kills the launcher, then PID1, then the whole PID namespace.
 
 The host Runner observes its direct child's exit with `waitid(WNOWAIT)` and
 collects standard streams before reaping it with `cmd.Wait()`. Until all
@@ -665,8 +716,10 @@ An independent bounded context controls cleanup. Unconfirmed live processes
 retain both cgroup and rootfs; unexpected rootfs contents or mounts retain the
 directory and produce a cleanup failure. The Runtime holds no namespace FD or
 host mount of the guest root; external namespace pinning by another trusted
-host process is outside this in-process ownership model. Runtime-process crash
-recovery is not implemented.
+host process is outside this in-process ownership model. A Runtime crash
+kills the workload processes through the parent-death chain, but the empty
+cgroup and rootfs directories remain; persistent crash recovery is not
+implemented.
 
 Sandbox integration and adversarial tests are implemented in
 `internal/runtime/sandbox_integration_test.go`.

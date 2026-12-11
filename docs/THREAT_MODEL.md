@@ -580,8 +580,21 @@ The host network namespace is still shared. The current syscall policy denies
 socket creation, and standard-stream checks reject inherited socket descriptors;
 network namespaces and destination-aware egress controls remain unimplemented.
 These controls do not establish a production boundary for arbitrary malicious
-code. Runtime `SIGKILL` recovery still requires a persistent registry or external
-supervisor.
+code.
+
+Workload lifetime is bounded. Every run has a mandatory timeout measured from
+its start; background processes left by the guest are drained only until that
+deadline, then stopped with SIGTERM and `cgroup.kill`. If the Runtime process
+is killed, the parent-death chain (launcher, then namespace PID1) kills the
+workload; only empty cgroup and rootfs directories remain until a persistent
+registry or external supervisor exists.
+
+Resource exhaustion is bounded per run by mandatory memory (with group OOM
+kill and no swap), task and CPU limits, and AgentGuard refuses to run on hosts
+below its minimum. Admission based on current headroom is best effort:
+concurrent runs can race, so the delegated root's own limits must cap the
+aggregate. A workload that consumes its scratch directory's disk space is not
+yet bounded.
 
 ---
 

@@ -257,6 +257,23 @@ launcher. The authorized host rollout and selected acceptance cases passed; see
 
 No production-ready security guarantees are currently provided.
 
+### System requirements
+
+AgentGuard runs next to your agent, so the host must fit the agent itself
+plus the workloads it runs.
+
+| | Minimum | Recommended |
+|---|---|---|
+| Memory | 4 GB | 8 GB or more |
+| CPU | 1 vCPU | 2 vCPU or more |
+| Kernel | Linux with cgroup v2 (unified hierarchy) and AppArmor | Ubuntu 26.04 LTS |
+
+Requirements are measured as *effective* resources, including cgroup memory
+limits, CPU quota and affinity, and PID limits, not just `/proc/meminfo` and
+`nproc`. `agentguard run` refuses to start below the minimum (exit code 69);
+`agentguard version` and `agentguard doctor` always work. Run
+`agentguard doctor` to see what AgentGuard measured and why.
+
 ### Building and testing the sandbox
 
 The initial tool set targets Debian/Ubuntu Linux amd64 and provides `/bin/sh`
@@ -273,7 +290,7 @@ go test -race ./... -count=1
 ```
 
 Build and install the independent Bootstrap using [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)
-before installing the matching v2 launcher. After reviewing `scripts/install-launcher.sh` and
+before installing the matching v3 launcher. After reviewing `scripts/install-launcher.sh` and
 `contrib/apparmor/agentguard-launcher`, a host administrator installs the
 root-owned launcher and its confined AppArmor profile:
 
@@ -293,26 +310,130 @@ explicit but invalid prerequisites fail. The scoped profile supports guest
 tools under `/bin`, workspace at `/workspace`, scratch at `/scratch`, and
 Runtime rootfs allocations directly under `/tmp`.
 
-Given an already configured delegated `AGENTGUARD_CGROUP_ROOT`:
+### Using the CLI
 
 ```sh
-bin/agentguard run --sandbox --timeout 5s \
+agentguard version          # never inspects the host
+agentguard doctor [--json]  # read-only readiness report; exit 1 if run would fail
+```
+
+Given an already configured delegated `AGENTGUARD_CGROUP_ROOT`, every run is
+sandboxed by default:
+
+```sh
+bin/agentguard run --timeout 30s --memory 512MiB --tasks 64 --cpu 0.5 \
   --workspace /absolute/canonical/project --scratch /absolute/canonical/scratch \
   --cwd /workspace --env EXPLICIT=value -- /bin/sh -c 'pwd; printf "%s\n" "$EXPLICIT"'
 ```
 
-Workspace defaults to read-only; `--workspace-readonly=false` explicitly permits
-writes. Scratch is writable. Direct development execution remains available
-with `agentguard run -- <command>`; a failed sandbox never selects that path.
-Neither mode implicitly inherits host environment variables. Sandbox resource
-limits include the launcher and init threads, so process limits must leave
-capacity for their Go runtimes.
+- Workspace defaults to read-only; `--workspace-readonly=false` explicitly
+  permits writes. Scratch is writable.
+- `--tasks` counts processes **and threads** (cgroup `pids.max`), 16-1024.
+  The launcher's own threads count too.
+- `--on-guest-exit=wait|terminate` overrides what happens to background
+  processes after the command exits (see `lifecycle` below).
+- `--unsafe-direct` runs the command on the host without isolation or resource
+  limits, for development only. A failed sandbox never falls back to it.
+- Neither mode implicitly inherits host environment variables.
+- Exit codes: the command's own code; 128+N if it was killed by signal N; 124
+  on timeout; 130 if canceled; 69 if the host is below the minimum; 1 for
+  other AgentGuard failures; 2 for usage errors.
+
+## Configuring limits
+
+AgentGuard enforces limits on every run (one `agentguard run` = one workload).
+You can tune them in a JSON config file. AgentGuard looks for it in this order:
+
+1. `--config PATH`
+2. `$AGENTGUARD_CONFIG`
+3. `~/.config/agentguard/config.json` (or `$XDG_CONFIG_HOME/agentguard/config.json`)
+
+If no file is found, the built-in defaults below are used. A complete example
+is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
+
+```json
+{
+  "limits": {
+    "max_timeout": "10m",
+    "max_memory": "4GiB",
+    "host_reserve": "1GiB",
+    "max_tasks": 1024,
+    "max_cpu": 2
+  },
+  "defaults": {
+    "timeout": "2m",
+    "memory": "1GiB",
+    "tasks": 256,
+    "cpu": 1
+  },
+  "admission": {
+    "min_free_memory": "512MiB"
+  },
+  "lifecycle": {
+    "on_guest_exit": "wait",
+    "termination_grace": "1s"
+  }
+}
+```
+
+### `limits`: the most any single run may request
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max_timeout` | `10m` | Longest a run may last before it is stopped. Cannot exceed 10m. |
+| `max_memory` | `4GiB`, capped at effective memory minus `host_reserve` | Most memory a run may request. |
+| `host_reserve` | `1GiB` | Memory kept free for your agent and the OS. Minimum `512MiB`. |
+| `max_tasks` | `1024` | Most tasks a run may have at once. A task is a process **or a thread** (cgroup `pids.max`). Range `16`-`1024`. |
+| `max_cpu` | all available CPUs | Most CPU cores a run may use. Fractions such as `1.5` are allowed. |
+
+### `defaults`: what a run gets when it doesn't ask
+
+| Key | Default | Meaning |
+|---|---|---|
+| `timeout` | `2m` | Used when `run` has no `--timeout`. |
+| `memory` | `1GiB` | Used when `run` has no `--memory`. |
+| `tasks` | `256` | Used when `run` has no `--tasks`. |
+| `cpu` | `1` | Used when `run` has no `--cpu`. |
+
+### `admission`: when to turn away new runs
+
+| Key | Default | Meaning |
+|---|---|---|
+| `min_free_memory` | `512MiB` | New runs are rejected while less than this much memory is currently available (swap not counted). Runs already in progress are not affected. Minimum `64MiB`. |
+
+### `lifecycle`: what happens after the main command exits
+
+| Key | Default | Meaning |
+|---|---|---|
+| `on_guest_exit` | `wait` | `wait`: keep the run alive until every background process it started has exited, but never past the run's timeout. `terminate`: stop leftover background processes as soon as the main command exits. Override per run with `--on-guest-exit`. |
+| `termination_grace` | `1s` | When a run is stopped (timeout, cancel, or `terminate`), processes get SIGTERM, then SIGKILL after this long. Range `100ms`-`10s`. |
+
+The timeout is measured from the start of the run. Waiting for background
+processes never extends it.
+
+### Rules
+
+- Limits cannot exceed what the host actually has. AgentGuard measures this
+  including cgroup limits, CPU quota and CPU affinity. A limit that is too
+  high is an error. AgentGuard never silently lowers it.
+- Each default must be within its limit.
+- Missing keys use the default. Unknown keys and negative values are errors.
+- Limits cannot be disabled, and the minimum host requirements (4 GB memory,
+  1 vCPU) cannot be lowered.
+- Limits can only be changed in this file, not with command-line flags.
+- The config file must be owned by you (or root), must not be writable by
+  others, must not be a symbolic link, and must not be inside a directory
+  that runs can write to.
+
+Run `agentguard doctor` to see the effective value and source of every limit.
+
+### Sandbox internals
 
 Phase 2C runs the fixed C Bootstrap after the Workload AppArmor transition.
 It checks the enforce label, all five zero capability sets, readonly executable
 mounts and FD contract, then installs NNP and a default-deny seccomp filter.
 Go PID1 reports READY only after the expected Guest exec event and successful
-resume/detach. The outer launcher contract is v2; mixed v1/v2 components fail
+resume/detach. The outer launcher contract is v3; mixed versions fail
 closed. Direct execution remains an explicit separate Runtime configuration.
 
 The independently built C artifact and installation are documented in
