@@ -14,6 +14,8 @@ const (
 	EventSandboxFailed       EventType = "sandbox_failed"
 	EventCleanupFailed       EventType = "workload_cleanup_failed"
 	EventWorkloadRejected    EventType = "workload_rejected"
+	EventWorkloadDraining    EventType = "workload_draining"
+	EventDescendantsKilled   EventType = "descendants_killed"
 )
 
 type Event struct {

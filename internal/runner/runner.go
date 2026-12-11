@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	goruntime "runtime"
 	"syscall"
 	"time"
 )
@@ -14,6 +15,10 @@ import (
 type LinuxOptions struct {
 	UseCgroupFD bool
 	CgroupFD    int
+	// ParentDeathSignal is delivered to the child if this process exits.
+	// Start runs on a locked OS thread because the kernel ties the signal
+	// to the forking thread.
+	ParentDeathSignal syscall.Signal
 }
 
 type Hooks struct {
@@ -54,6 +59,18 @@ type Result struct {
 	Duration        time.Duration
 	TimedOut        bool
 	Canceled        bool
+
+	// Set by the Runtime, not by Run.
+	// GuestExited reports that the guest exited on its own; only then is
+	// ExitCode its exit status.
+	GuestExited bool
+	// DescendantsKilled reports that processes left behind after the guest
+	// exited were stopped by AgentGuard.
+	DescendantsKilled bool
+	// Reason explains a failed or stopped run; empty for normal completion.
+	Reason string
+	// Detail refines Reason, e.g. a failure stage or OOM scope.
+	Detail string
 }
 
 type TerminationReason string
@@ -103,6 +120,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		sysProcAttr.UseCgroupFD = true
 		sysProcAttr.CgroupFD = req.Linux.CgroupFD
 	}
+	if req.Linux.ParentDeathSignal != 0 {
+		sysProcAttr.Pdeathsig = req.Linux.ParentDeathSignal
+	}
 
 	cmd.SysProcAttr = sysProcAttr
 
@@ -131,6 +151,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 	start := time.Now()
 
+	if req.Linux.ParentDeathSignal != 0 {
+		// The kernel delivers the parent-death signal when the forking
+		// thread exits. Keep this goroutine on that thread until the child
+		// is reaped, so no unrelated thread exit can kill the child early.
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
+	}
 	err = cmd.Start()
 
 	if err != nil {

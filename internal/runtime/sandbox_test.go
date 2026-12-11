@@ -71,7 +71,7 @@ func TestSandboxLifecycleRequiresReady(t *testing.T) {
 				if err := req.Hooks.OnStarted(123); err != nil {
 					return runner.Result{}, err
 				}
-				if w.State() != workload.StatePreparing {
+				if w.State() != workload.StateStarting {
 					t.Fatal("launcher start was treated as guest start")
 				}
 				if err := req.Startup.Wait(ctx); err != nil {
@@ -139,7 +139,7 @@ func TestRootfsCleanupRequiresConfirmedEmptyGroup(t *testing.T) {
 	}
 	g := &cleanupFaultGroup{waitErr: errors.New("still populated")}
 	rt := &Runtime{cleanupTimeout: time.Second}
-	if err := rt.cleanupGroup(g, true, allocation); err == nil {
+	if err := rt.cleanupGroup(g, true, nil, allocation); err == nil {
 		t.Fatal("cleanup error lost")
 	}
 	if _, err := os.Stat(allocation.path); err != nil {
@@ -157,7 +157,7 @@ func TestRootfsCleanupRequiresConfirmedEmptyGroup(t *testing.T) {
 			t.Fatal("cleanup has no deadline")
 		}
 	}
-	if err := rt.cleanupGroup(g, true, allocation); err != nil {
+	if err := rt.cleanupGroup(g, true, nil, allocation); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(allocation.path); !os.IsNotExist(err) {

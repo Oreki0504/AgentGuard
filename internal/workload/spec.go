@@ -11,9 +11,21 @@ type Spec struct {
 	WorkingDir string
 	Env        []string
 	Timeout    time.Duration
+	// OnGuestExit overrides the Runtime's default lifecycle policy for this
+	// run: "wait" or "terminate". Empty uses the Runtime default.
+	OnGuestExit string
 
 	Resources ResourceSpec
 }
+
+// Lifecycle policies for what happens when the guest exits while its
+// descendants are still running.
+const (
+	// OnGuestExitWait drains: wait for descendants until the run's deadline.
+	OnGuestExitWait = "wait"
+	// OnGuestExitTerminate stops leftover descendants right away.
+	OnGuestExitTerminate = "terminate"
+)
 
 type ResourceSpec struct {
 	MemoryBytes int64
@@ -37,6 +49,11 @@ func (s Spec) Validate() error {
 	}
 	if s.Resources.CPUMilliCores < 0 {
 		return fmt.Errorf("CPU limit must not be negative")
+	}
+	switch s.OnGuestExit {
+	case "", OnGuestExitWait, OnGuestExitTerminate:
+	default:
+		return fmt.Errorf("on_guest_exit must be %q or %q", OnGuestExitWait, OnGuestExitTerminate)
 	}
 	return nil
 }

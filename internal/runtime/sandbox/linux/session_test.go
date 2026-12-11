@@ -35,11 +35,22 @@ func TestSessionOwnsBootstrapAndChildDescriptors(t *testing.T) {
 				}
 				defer session.Close()
 				files := session.ExtraFiles()
-				if len(files) != 3+len(c.Files)+len(c.Mounts) || files[len(files)-1] != bootstrap {
+				if len(files) != 4+len(c.Files)+len(c.Mounts) || files[len(files)-2] != bootstrap {
 					t.Fatal("Bootstrap FD contract changed or duplicated")
 				}
-				for _, file := range files[:len(files)-1] {
-					fds = append(fds, file.Fd())
+				for i, file := range files {
+					if i != len(files)-2 {
+						fds = append(fds, file.Fd())
+					}
+				}
+				lifeWrite := session.lifeWrite.Fd()
+				if mode == "started" {
+					defer func() {
+						session.Close()
+						if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, lifeWrite, syscall.F_GETFD, 0); errno != syscall.EBADF {
+							t.Fatal("lifeline writer survived Close")
+						}
+					}()
 				}
 				readFD := session.read.Fd()
 				if mode == "started" {

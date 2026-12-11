@@ -255,6 +255,29 @@ func (g *Group) Kill() error {
 	return nil
 }
 
+// Populated reports whether any live process remains in the group. Zombies
+// do not count.
+func (g *Group) Populated() (bool, error) {
+	return readPopulated(filepath.Join(g.path, "cgroup.events"))
+}
+
+// Procs returns the PIDs currently in the group.
+func (g *Group) Procs() ([]int, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, "cgroup.procs"))
+	if err != nil {
+		return nil, fmt.Errorf("read cgroup.procs: %w", err)
+	}
+	var pids []int
+	for _, field := range strings.Fields(string(data)) {
+		pid, err := strconv.Atoi(field)
+		if err != nil || pid <= 0 {
+			return nil, fmt.Errorf("invalid cgroup.procs entry %q", field)
+		}
+		pids = append(pids, pid)
+	}
+	return pids, nil
+}
+
 func (g *Group) WaitEmpty(ctx context.Context) error {
 	const pollInterval = 10 * time.Millisecond
 

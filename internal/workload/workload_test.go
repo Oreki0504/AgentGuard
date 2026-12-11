@@ -22,11 +22,12 @@ func TestNew(t *testing.T) {
 		)
 	}
 
-	if w.State() != StatePreparing {
+	if w.State() != StateCreated || w.Kind() != KindTask {
 		t.Fatalf(
-			"unexpected initial state: got %q, want %q",
+			"unexpected initial state: got %q (%s), want %q (task)",
 			w.State(),
-			StatePreparing,
+			w.Kind(),
+			StateCreated,
 		)
 	}
 
@@ -43,128 +44,75 @@ func TestNew(t *testing.T) {
 	}
 }
 func TestTransition(t *testing.T) {
-	tests := []struct {
-		name    string
-		from    State
-		to      State
-		wantErr bool
-	}{
-		{
-			name:    "preparing to running",
-			from:    StatePreparing,
-			to:      StateRunning,
-			wantErr: false,
-		},
-		{
-			name:    "preparing to cleaning",
-			from:    StatePreparing,
-			to:      StateCleaning,
-			wantErr: false,
-		},
-		{
-			name:    "running to terminating",
-			from:    StateRunning,
-			to:      StateTerminating,
-			wantErr: false,
-		},
-		{
-			name:    "running to cleaning",
-			from:    StateRunning,
-			to:      StateCleaning,
-			wantErr: false,
-		},
-		{
-			name:    "terminating to cleaning",
-			from:    StateTerminating,
-			to:      StateCleaning,
-			wantErr: false,
-		},
-		{
-			name:    "cleaning to finished",
-			from:    StateCleaning,
-			to:      StateFinished,
-			wantErr: false,
-		},
-		{
-			name:    "cleaning to failed",
-			from:    StateCleaning,
-			to:      StateFailed,
-			wantErr: false,
-		},
-
-		// Invalid transitions
-		{
-			name:    "preparing directly to finished",
-			from:    StatePreparing,
-			to:      StateFinished,
-			wantErr: true,
-		},
-		{
-			name:    "running directly to finished",
-			from:    StateRunning,
-			to:      StateFinished,
-			wantErr: true,
-		},
-		{
-			name:    "finished back to running",
-			from:    StateFinished,
-			to:      StateRunning,
-			wantErr: true,
-		},
-		{
-			name:    "failed back to running",
-			from:    StateFailed,
-			to:      StateRunning,
-			wantErr: true,
-		},
+	valid := [][2]State{
+		{StateCreated, StateValidating},
+		{StateValidating, StatePreparing},
+		{StateValidating, StateFailed},
+		{StatePreparing, StateStarting},
+		{StatePreparing, StateCleaning},
+		{StateStarting, StateRunning},
+		{StateStarting, StateStopping},
+		{StateStarting, StateCleaning},
+		{StateRunning, StateDraining},
+		{StateRunning, StateStopping},
+		{StateRunning, StateCleaning},
+		{StateDraining, StateCleaning},
+		{StateDraining, StateStopping},
+		{StateStopping, StateCleaning},
+		{StateCleaning, StateFinished},
+		{StateCleaning, StateFailed},
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w := &Workload{
-				id:    "test-workload",
-				state: tt.from,
+	invalid := [][2]State{
+		{StateCreated, StatePreparing},
+		{StateCreated, StateRunning},
+		{StatePreparing, StateFailed}, // must clean partial resources first
+		{StatePreparing, StateRunning},
+		{StateRunning, StateFinished},
+		{StateDraining, StateRunning},
+		{StateStopping, StateRunning}, // termination is irreversible
+		{StateStopping, StateDraining},
+		{StateFinished, StateRunning},
+		{StateFailed, StateRunning},
+		{StateRunning, StateActive}, // Service states are reserved
+		{StateCleaning, StateStopped},
+		{StateCleaning, StateExpired},
+	}
+	check := func(from, to State, wantErr bool) {
+		t.Helper()
+		w := &Workload{id: "test-workload", kind: KindTask, state: from}
+		err := w.Transition(to)
+		if wantErr {
+			if err == nil {
+				t.Fatalf("expected transition %s -> %s to fail", from, to)
 			}
-
-			err := w.Transition(tt.to)
-
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf(
-						"expected transition %s -> %s to fail",
-						tt.from,
-						tt.to,
-					)
-				}
-
-				if w.State() != tt.from {
-					t.Fatalf(
-						"state changed after invalid transition: got %q, want %q",
-						w.State(),
-						tt.from,
-					)
-				}
-
-				return
+			if w.State() != from {
+				t.Fatalf("state changed after invalid transition: got %q, want %q", w.State(), from)
 			}
+			return
+		}
+		if err != nil || w.State() != to {
+			t.Fatalf("transition %s -> %s: state=%s err=%v", from, to, w.State(), err)
+		}
+	}
+	for _, pair := range valid {
+		check(pair[0], pair[1], false)
+	}
+	for _, pair := range invalid {
+		check(pair[0], pair[1], true)
+	}
+	service := &Workload{id: "svc", kind: KindService, state: StateCreated}
+	if err := service.Transition(StateValidating); err == nil {
+		t.Fatal("service workloads are not implemented and must not transition")
+	}
+}
 
-			if err != nil {
-				t.Fatalf(
-					"transition %s -> %s returned error: %v",
-					tt.from,
-					tt.to,
-					err,
-				)
-			}
-
-			if w.State() != tt.to {
-				t.Fatalf(
-					"unexpected state: got %q, want %q",
-					w.State(),
-					tt.to,
-				)
-			}
-		})
+func TestTerminalReason(t *testing.T) {
+	w := &Workload{id: "w", kind: KindTask, state: StateCleaning}
+	if err := w.TransitionWithReason(StateFailed, "drain_timeout"); err != nil {
+		t.Fatal(err)
+	}
+	if w.Reason() != "drain_timeout" || w.FinishedAt().IsZero() {
+		t.Fatalf("reason=%q finished=%v", w.Reason(), w.FinishedAt())
 	}
 }
 
@@ -207,9 +155,10 @@ func TestTransitionUpdatesTimestamps(t *testing.T) {
 		t.Fatalf("New returned error: %v", err)
 	}
 
-	err = w.Transition(StateRunning)
-	if err != nil {
-		t.Fatalf("transition to running failed: %v", err)
+	for _, next := range []State{StateValidating, StatePreparing, StateStarting, StateRunning} {
+		if err := w.Transition(next); err != nil {
+			t.Fatalf("transition to %s failed: %v", next, err)
+		}
 	}
 
 	if w.StartedAt().IsZero() {

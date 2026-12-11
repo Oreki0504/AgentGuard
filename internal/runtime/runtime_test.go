@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Oreki0504/AgentGuard/internal/audit"
+	"github.com/Oreki0504/AgentGuard/internal/cgroupv2"
 	"github.com/Oreki0504/AgentGuard/internal/runner"
 	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
@@ -49,11 +50,12 @@ func TestRequestFromSpec(t *testing.T) {
 		t.Fatalf("unexpected env: %v", req.Env)
 	}
 
-	if req.Timeout != spec.Timeout {
+	// The Runtime enforces the deadline through the context, measured from
+	// the start of Run, so the request itself carries no timeout.
+	if req.Timeout != 0 {
 		t.Fatalf(
-			"unexpected timeout: got %v, want %v",
+			"unexpected timeout: got %v, want 0",
 			req.Timeout,
-			spec.Timeout,
 		)
 	}
 }
@@ -83,6 +85,18 @@ func (g *fakeCgroupGroup) WaitEmpty(
 func (g *fakeCgroupGroup) Remove() error {
 	g.removeCalled = true
 	return nil
+}
+
+func (g *fakeCgroupGroup) Populated() (bool, error) { return false, nil }
+
+func (g *fakeCgroupGroup) Procs() ([]int, error) { return nil, nil }
+
+func (g *fakeCgroupGroup) MemoryEvents() (cgroupv2.MemoryEvents, error) {
+	return cgroupv2.MemoryEvents{}, nil
+}
+
+func (g *fakeCgroupGroup) MemoryBaseline() (cgroupv2.MemoryEvents, bool) {
+	return cgroupv2.MemoryEvents{}, true
 }
 
 type fakeCgroupBackend struct {

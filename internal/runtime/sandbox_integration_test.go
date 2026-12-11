@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -594,6 +595,41 @@ func TestSandboxGuest(t *testing.T) {
 	case "linger-child":
 		fmt.Println("detached-child")
 		time.Sleep(30 * time.Second)
+	case "background-work":
+		// The guest exits at once; its descendant finishes the work later.
+		if err := child("background-work-child").Start(); err != nil {
+			fail("background fork: %v", err)
+		}
+	case "background-work-child":
+		time.Sleep(time.Second)
+		fmt.Println("background-done")
+	case "background-forever":
+		if err := child("forever-child").Start(); err != nil {
+			fail("background fork: %v", err)
+		}
+	case "forever-child":
+		fmt.Println("forever-started")
+		time.Sleep(60 * time.Second)
+	case "background-ignore-term":
+		if err := child("ignore-term-child").Start(); err != nil {
+			fail("background fork: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond) // let the child install its handler
+	case "ignore-term-child":
+		signal.Ignore(syscall.SIGTERM)
+		fmt.Println("ignoring-term")
+		time.Sleep(60 * time.Second)
+	case "oom":
+		// Touch far more memory than the workload limit.
+		var chunks [][]byte
+		for i := 0; i < 64; i++ {
+			chunk := make([]byte, 16<<20)
+			for j := 0; j < len(chunk); j += 4096 {
+				chunk[j] = 1
+			}
+			chunks = append(chunks, chunk)
+		}
+		fmt.Println("unexpectedly allocated", len(chunks))
 	default:
 		fail("unknown guest mode")
 	}
@@ -763,5 +799,200 @@ func TestGuestMountinfoRejectsUnsafeLayout(t *testing.T) {
 				t.Fatal("unsafe mount layout accepted")
 			}
 		})
+	}
+}
+
+// Bounded Descendant Drain against the installed launcher.
+func TestSandboxDrainIntegration(t *testing.T) {
+	cases := []struct {
+		name, guest, policy string
+		timeout             time.Duration
+		wantState           workload.State
+		wantReason          string
+		check               func(t *testing.T, result runner.Result, events []audit.Event, elapsed time.Duration)
+	}{
+		{"drain-background-work", "background-work", "", 5 * time.Second, workload.StateFinished, "",
+			func(t *testing.T, r runner.Result, events []audit.Event, _ time.Duration) {
+				if !strings.Contains(r.Stdout, "background-done") || r.DescendantsKilled || !r.GuestExited || r.ExitCode != 0 {
+					t.Fatalf("background work was not drained: %+v", r)
+				}
+				if !hasEvent(events, audit.EventWorkloadDraining, "") || hasEvent(events, audit.EventWorkloadTerminating, "") {
+					t.Fatalf("events = %+v", events)
+				}
+			}},
+		{"drain-deadline", "background-forever", "", 1500 * time.Millisecond, workload.StateFailed, ReasonDrainTimeout,
+			func(t *testing.T, r runner.Result, events []audit.Event, elapsed time.Duration) {
+				// The deadline counts from the start of the run, not from guest exit.
+				if elapsed < 1500*time.Millisecond || elapsed > 4*time.Second {
+					t.Fatalf("elapsed %v is not bounded by the original deadline", elapsed)
+				}
+				if !r.TimedOut || !r.GuestExited || r.ExitCode != 0 || !r.DescendantsKilled {
+					t.Fatalf("result = %+v", r)
+				}
+				if !hasEvent(events, audit.EventDescendantsKilled, "") {
+					t.Fatalf("events = %+v", events)
+				}
+			}},
+		{"drain-ignore-term", "background-ignore-term", "", 1500 * time.Millisecond, workload.StateFailed, ReasonDrainTimeout,
+			func(t *testing.T, r runner.Result, _ []audit.Event, elapsed time.Duration) {
+				// SIGTERM is ignored, so SIGKILL follows after the 1s grace period.
+				if !strings.Contains(r.Stdout, "ignoring-term") || elapsed < 2400*time.Millisecond || elapsed > 6*time.Second {
+					t.Fatalf("elapsed=%v result=%+v", elapsed, r)
+				}
+			}},
+		{"terminate-mode", "background-forever", workload.OnGuestExitTerminate, 5 * time.Second, workload.StateFinished, ReasonGuestExited,
+			func(t *testing.T, r runner.Result, events []audit.Event, elapsed time.Duration) {
+				if elapsed > 3*time.Second || !r.DescendantsKilled || r.ExitCode != 0 {
+					t.Fatalf("elapsed=%v result=%+v", elapsed, r)
+				}
+				if hasEvent(events, audit.EventWorkloadDraining, "") {
+					t.Fatalf("terminate policy must not drain: %+v", events)
+				}
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := sandboxIntegrationConfig(t)
+			spec := sandboxSpec("/bin/attack", "-test.run=^TestSandboxGuest$", "--", tc.guest)
+			spec.Env = []string{"AGENTGUARD_TEST_GUEST=1"}
+			spec.Timeout = tc.timeout
+			spec.OnGuestExit = tc.policy
+			start := time.Now()
+			result, w, events, _ := runSandboxIntegration(t, cfg, spec)
+			elapsed := time.Since(start)
+			if w.State() != tc.wantState || w.Reason() != tc.wantReason {
+				t.Fatalf("state=%s reason=%q result=%+v", w.State(), w.Reason(), result)
+			}
+			tc.check(t, result, events, elapsed)
+		})
+	}
+}
+
+func TestSandboxDrainCancelIntegration(t *testing.T) {
+	cfg := sandboxIntegrationConfig(t)
+	rt, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := sandboxSpec("/bin/attack", "-test.run=^TestSandboxGuest$", "--", "background-forever")
+	spec.Env = []string{"AGENTGUARD_TEST_GUEST=1"}
+	w, err := workload.New(fmt.Sprintf("drain-cancel-%d", os.Getpid()), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for w.State() != workload.StateDraining && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
+	start := time.Now()
+	result, _ := rt.Run(ctx, w)
+	if w.State() != workload.StateFailed || w.Reason() != ReasonCanceled || !result.Canceled || time.Since(start) > 4*time.Second {
+		t.Fatalf("state=%s reason=%s result=%+v", w.State(), w.Reason(), result)
+	}
+}
+
+func TestSandboxOOMIntegration(t *testing.T) {
+	cfg := sandboxIntegrationConfig(t)
+	spec := sandboxSpec("/bin/attack", "-test.run=^TestSandboxGuest$", "--", "oom")
+	spec.Env = []string{"AGENTGUARD_TEST_GUEST=1"}
+	result, w, _, _ := runSandboxIntegration(t, cfg, spec)
+	if w.State() != workload.StateFailed || w.Reason() != ReasonOOMKilled || result.Detail != "oom_scope=workload" {
+		t.Fatalf("state=%s reason=%s result=%+v", w.State(), w.Reason(), result)
+	}
+}
+
+// TestSandboxHostDeathHelper is a stand-in Runtime process for
+// TestSandboxHostDeathIntegration. It prints the cgroup and rootfs, then
+// blocks in Run until it is killed.
+func TestSandboxHostDeathHelper(t *testing.T) {
+	if os.Getenv("AGENTGUARD_HOST_DEATH_HELPER") != "1" {
+		return
+	}
+	cfg := sandboxIntegrationConfig(t)
+	rt, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := sandboxSpec("/bin/attack", "-test.run=^TestSandboxGuest$", "--", "linger")
+	spec.Env = []string{"AGENTGUARD_TEST_GUEST=1"}
+	spec.Timeout = 60 * time.Second
+	w, err := workload.New(fmt.Sprintf("host-death-%d", os.Getpid()), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.execute = func(ctx context.Context, req runner.Request) (runner.Result, error) {
+		rootfs := inspectLaunchConfig(t, req.ExtraFiles[0]).Rootfs
+		ready := req.Hooks.OnReady
+		req.Hooks.OnReady = func(pid int) error {
+			err := ready(pid)
+			fmt.Printf("HOST_DEATH_READY %s %s\n", filepath.Join(cfg.CgroupRoot, cgroupName(w.ID())), rootfs)
+			return err
+		}
+		return runner.Run(ctx, req)
+	}
+	rt.Run(context.Background(), w)
+}
+
+func TestSandboxHostDeathIntegration(t *testing.T) {
+	cfg := sandboxIntegrationConfig(t)
+	_ = cfg
+	helper := exec.Command(os.Args[0], "-test.run=^TestSandboxHostDeathHelper$", "-test.v")
+	helper.Env = append(os.Environ(), "AGENTGUARD_HOST_DEATH_HELPER=1")
+	stdout, err := helper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var cgroupPath, rootfs string
+	buf := make([]byte, 4096)
+	var seen string
+	deadline := time.Now().Add(10 * time.Second)
+	for cgroupPath == "" && time.Now().Before(deadline) {
+		n, err := stdout.Read(buf)
+		seen += string(buf[:n])
+		for _, line := range strings.Split(seen, "\n") {
+			if fields := strings.Fields(line); len(fields) == 3 && fields[0] == "HOST_DEATH_READY" {
+				cgroupPath, rootfs = fields[1], fields[2]
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if cgroupPath == "" {
+		helper.Process.Kill()
+		helper.Wait()
+		t.Fatalf("helper never reached READY: %q", seen)
+	}
+	// Kill the Runtime process. Nobody writes cgroup.kill from here on:
+	// only the parent-death chain may empty the workload.
+	if err := helper.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	helper.Wait()
+	emptyBy := time.Now().Add(3 * time.Second)
+	for {
+		data, err := os.ReadFile(filepath.Join(cgroupPath, "cgroup.events"))
+		if err == nil && strings.Contains(string(data), "populated 0") {
+			break
+		}
+		if time.Now().After(emptyBy) {
+			t.Fatalf("workload survived Runtime death: %q err=%v", data, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Runtime crash recovery is not implemented: remove leftovers here.
+	if err := os.Remove(cgroupPath); err != nil {
+		t.Errorf("remove leftover cgroup: %v", err)
+	}
+	if err := os.Remove(rootfs); err != nil && !os.IsNotExist(err) {
+		t.Errorf("remove leftover rootfs: %v", err)
 	}
 }

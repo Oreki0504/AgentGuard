@@ -49,6 +49,10 @@ type Session struct {
 	read, write *os.File
 	sources     []*os.File
 	bootstrap   *os.File
+	// lifeRead goes to the launcher; this process keeps lifeWrite open for
+	// the whole run. The launcher sees EOF if the Runtime died before the
+	// launcher armed its parent-death signal.
+	lifeRead, lifeWrite *os.File
 }
 
 // Prepare takes ownership of bootstrap on success and failure. The trusted
@@ -101,13 +105,17 @@ func Prepare(c Config, bootstrap *os.File) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.lifeRead, s.lifeWrite, err = os.Pipe()
+	if err != nil {
+		return nil, err
+	}
 	ok = true
 	return s, nil
 }
 
 func (s *Session) ExtraFiles() []*os.File {
 	files := append([]*os.File{s.config, s.write}, s.sources...)
-	return append(files, s.bootstrap)
+	return append(files, s.bootstrap, s.lifeRead)
 }
 
 // Started closes the host's copies of all child endpoints and source handles.
@@ -128,7 +136,16 @@ func (s *Session) Started(int) error {
 		s.bootstrap.Close()
 		s.bootstrap = nil
 	}
+	if s.lifeRead != nil {
+		s.lifeRead.Close()
+		s.lifeRead = nil
+	}
 	return nil
+}
+
+// Next returns the next status message after READY. It honors ctx.
+func (s *Session) Next(ctx context.Context) (Message, error) {
+	return s.readContext(ctx)
 }
 
 func (s *Session) readContext(ctx context.Context) (Message, error) {
@@ -155,23 +172,34 @@ func (s *Session) WaitReady(ctx context.Context) error {
 	return nil
 }
 
+// WaitResult skips GUEST_EXITED and returns the guest exit code from EXIT.
 func (s *Session) WaitResult(ctx context.Context) (int, error) {
-	m, err := s.readContext(ctx)
-	if err != nil {
-		return -1, &Failure{Stage: "protocol", Reason: "missing or malformed EXIT"}
+	for {
+		m, err := s.readContext(ctx)
+		if err != nil {
+			return -1, &Failure{Stage: "protocol", Reason: "missing or malformed EXIT"}
+		}
+		switch m.Type {
+		case MessageGuestExited:
+			continue
+		case MessageError:
+			return -1, messageError(m)
+		case MessageExit:
+			return *m.ExitCode, nil
+		default:
+			return -1, &Failure{Stage: "protocol", Reason: "expected EXIT"}
+		}
 	}
-	if m.Type == "ERROR" {
-		return -1, messageError(m)
-	}
-	if m.Type != "EXIT" {
-		return -1, &Failure{Stage: "protocol", Reason: "expected EXIT"}
-	}
-	return *m.ExitCode, nil
 }
 
 func (s *Session) Close() {
 	s.Started(0)
 	if s.read != nil {
 		s.read.Close()
+		s.read = nil
+	}
+	if s.lifeWrite != nil {
+		s.lifeWrite.Close()
+		s.lifeWrite = nil
 	}
 }

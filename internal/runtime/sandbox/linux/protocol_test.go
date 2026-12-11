@@ -14,7 +14,7 @@ import (
 func testConfig(t *testing.T) Config {
 	t.Helper()
 	return Config{Version: Version, WorkloadID: "test", Argv: []string{"/bin/sh"}, WorkingDir: "/", Rootfs: filepath.Join(t.TempDir(), "root"), StartupTimeout: time.Second,
-		Files: []File{{Source: "/usr/bin/dash", Target: "/bin/sh"}}}
+		Files: []File{{Source: "/usr/bin/dash", Target: "/bin/sh"}}, OnGuestExit: "wait", TerminationGrace: time.Second}
 }
 
 func TestConfigRejectsUnsafeInputs(t *testing.T) {
@@ -35,6 +35,11 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		"invalid env":            func(c *Config) { c.Env = []string{"secret"} },
 		"unbounded startup":      func(c *Config) { c.StartupTimeout = MaxStartupTimeout + 1 },
 		"root working traversal": func(c *Config) { c.WorkingDir = "/../" },
+		"v2 launch contract":     func(c *Config) { c.Version = 2 },
+		"unknown guest exit":     func(c *Config) { c.OnGuestExit = "ignore" },
+		"missing guest exit":     func(c *Config) { c.OnGuestExit = "" },
+		"grace too short":        func(c *Config) { c.TerminationGrace = MinTerminationGrace - 1 },
+		"grace too long":         func(c *Config) { c.TerminationGrace = MaxTerminationGrace + 1 },
 	}
 	for name, change := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -156,5 +161,34 @@ func TestPrepareDoesNotInheritEnvironment(t *testing.T) {
 	}
 	if strings.Join(got.Env, ",") != "EXPLICIT=value" {
 		t.Fatalf("unexpected guest env: %v", got.Env)
+	}
+}
+
+func TestLifecycleMessages(t *testing.T) {
+	code := 7
+	bad := []Message{
+		{Version: Version, Type: MessageGuestExited},                    // no exit code
+		{Version: Version, Type: MessageReady, DescendantsKilled: true}, // only on EXIT
+		{Version: Version, Type: MessageGuestExited, ExitCode: &code, DescendantsKilled: true},
+		{Version: 2, Type: MessageExit, ExitCode: &code}, // mixed v2/v3
+	}
+	for _, m := range bad {
+		if err := m.Validate(); err == nil {
+			t.Fatalf("accepted %+v", m)
+		}
+	}
+	var b bytes.Buffer
+	for _, m := range []Message{
+		{Version: Version, Type: MessageGuestExited, ExitCode: &code},
+		{Version: Version, Type: MessageExit, ExitCode: &code, DescendantsKilled: true},
+	} {
+		b.Reset()
+		if err := WriteMessage(&b, m); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadMessage(&b)
+		if err != nil || got.Type != m.Type || *got.ExitCode != code || got.DescendantsKilled != m.DescendantsKilled {
+			t.Fatalf("roundtrip: %+v %v", got, err)
+		}
 	}
 }
