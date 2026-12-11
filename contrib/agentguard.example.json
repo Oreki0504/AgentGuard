@@ -1,0 +1,22 @@
+{
+  "limits": {
+    "max_timeout": "10m",
+    "max_memory": "4GiB",
+    "host_reserve": "1GiB",
+    "max_tasks": 1024,
+    "max_cpu": 2
+  },
+  "defaults": {
+    "timeout": "2m",
+    "memory": "1GiB",
+    "tasks": 256,
+    "cpu": 1
+  },
+  "admission": {
+    "min_free_memory": "512MiB"
+  },
+  "lifecycle": {
+    "on_guest_exit": "wait",
+    "termination_grace": "1s"
+  }
+}

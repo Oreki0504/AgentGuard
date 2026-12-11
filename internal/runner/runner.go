@@ -56,9 +56,12 @@ type Result struct {
 	StdoutTruncated bool
 	StderrTruncated bool
 	ExitCode        int
-	Duration        time.Duration
-	TimedOut        bool
-	Canceled        bool
+	// Signal is the signal that killed the direct child, or 0. ExitCode is
+	// -1 in that case.
+	Signal   int
+	Duration time.Duration
+	TimedOut bool
+	Canceled bool
 
 	// Set by the Runtime, not by Run.
 	// GuestExited reports that the guest exited on its own; only then is
@@ -274,6 +277,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 	if cmd.ProcessState != nil {
 		result.ExitCode = cmd.ProcessState.ExitCode()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			result.Signal = int(status.Signal())
+		}
 	}
 
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {

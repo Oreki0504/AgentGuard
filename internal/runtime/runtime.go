@@ -264,7 +264,11 @@ func (r *Runtime) Run(
 		lc.mu.Unlock()
 		if !stopped && !result.TimedOut && !result.Canceled && lc.ready {
 			runErr = nil // Pipes held by descendants are expected while draining.
-			lc.drainDirect(runCtx, result.ExitCode)
+			code := result.ExitCode
+			if result.Signal > 0 {
+				code = 128 + result.Signal // Same convention as sandbox PID1.
+			}
+			lc.drainDirect(runCtx, code)
 		}
 	}
 	// A Runner that reports timeout or cancellation without the hook (fakes,
