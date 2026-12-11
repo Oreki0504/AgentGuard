@@ -196,6 +196,17 @@ func TestCreateCgroupIntegration(t *testing.T) {
 		)
 	}
 
+	oomGroupData, err := os.ReadFile(filepath.Join(group.Path(), "memory.oom.group"))
+	if err != nil {
+		t.Fatalf("failed to read memory.oom.group: %v", err)
+	}
+	if strings.TrimSpace(string(oomGroupData)) != "1" {
+		t.Fatalf("unexpected memory.oom.group: got %q, want %q", strings.TrimSpace(string(oomGroupData)), "1")
+	}
+	if baseline, ok := group.MemoryBaseline(); !ok || baseline != (MemoryEvents{}) {
+		t.Fatalf("unexpected memory baseline: %+v ok=%v", baseline, ok)
+	}
+
 	pidsData, err := os.ReadFile(
 		filepath.Join(group.Path(), "pids.max"),
 	)
@@ -802,6 +813,15 @@ print("unexpectedly allocated memory")
 		)
 	}
 
+	events, err := group.MemoryEvents()
+	if err != nil {
+		t.Fatalf("MemoryEvents returned error: %v", err)
+	}
+	baseline, ok := group.MemoryBaseline()
+	if !ok || events.OOMGroupKill <= baseline.OOMGroupKill {
+		t.Fatalf("expected a group OOM kill above baseline: events=%+v baseline=%+v", events, baseline)
+	}
+
 	peakData, err := os.ReadFile(
 		filepath.Join(group.Path(), "memory.peak"),
 	)
@@ -883,5 +903,40 @@ print("unexpectedly allocated memory")
 			current,
 			memoryLimit,
 		)
+	}
+}
+
+func TestParseMemoryEvents(t *testing.T) {
+	ev, err := parseMemoryEvents("low 0\nhigh 1\nmax 2\noom 3\noom_kill 4\noom_group_kill 5\nsock_throttled 9\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := MemoryEvents{Low: 0, High: 1, Max: 2, OOM: 3, OOMKill: 4, OOMGroupKill: 5}
+	if ev != want {
+		t.Fatalf("got %+v, want %+v", ev, want)
+	}
+	// Older kernels have no oom_group_kill.
+	if ev, err := parseMemoryEvents("low 0\nhigh 0\nmax 0\noom 1\noom_kill 1\n"); err != nil || ev.OOMGroupKill != 0 {
+		t.Fatalf("ev=%+v err=%v", ev, err)
+	}
+	for _, bad := range []string{"oom x\noom_kill 0\n", "oom 1 2\noom_kill 0\n", "low 0\n"} {
+		if _, err := parseMemoryEvents(bad); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}
+
+func TestMemoryEventsReadsGroupFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "memory.events"), []byte("oom 0\noom_kill 2\noom_group_kill 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := &Group{path: dir}
+	ev, err := g.MemoryEvents()
+	if err != nil || ev.OOMKill != 2 || ev.OOMGroupKill != 1 {
+		t.Fatalf("ev=%+v err=%v", ev, err)
+	}
+	if _, ok := g.MemoryBaseline(); ok {
+		t.Fatal("group without memory limit must have no baseline")
 	}
 }

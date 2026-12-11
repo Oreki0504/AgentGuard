@@ -16,6 +16,19 @@ const cpuPeriodMicros int64 = 100_000
 
 type Group struct {
 	path string
+	// memoryBaseline is memory.events at creation, before any process was
+	// placed in the group. It is nil when no memory limit is configured.
+	memoryBaseline *MemoryEvents
+}
+
+// MemoryEvents holds the cgroup v2 memory.events counters.
+type MemoryEvents struct {
+	Low          uint64
+	High         uint64
+	Max          uint64
+	OOM          uint64 // usage hit memory.max; not proof that anything was killed
+	OOMKill      uint64 // processes killed by the OOM killer
+	OOMGroupKill uint64 // whole-group OOM kills (memory.oom.group=1)
 }
 
 func Create(
@@ -59,6 +72,15 @@ func Create(
 		); err != nil {
 			return nil, fmt.Errorf("disable workload swap: %w", err)
 		}
+
+		// Kill the whole workload on OOM rather than one arbitrary member,
+		// which could be the launcher or init instead of the guest.
+		if err := writeControl(
+			filepath.Join(path, "memory.oom.group"),
+			"1",
+		); err != nil {
+			return nil, fmt.Errorf("enable group OOM kill: %w", err)
+		}
 	}
 
 	if resources.MaxTasks > 0 {
@@ -84,11 +106,77 @@ func Create(
 		}
 	}
 
+	group := &Group{path: path}
+
+	if resources.MemoryBytes > 0 {
+		// A freshly created group has zero counters. Anything else means
+		// the group is not new, and later OOM attribution would be wrong.
+		baseline, err := group.MemoryEvents()
+		if err != nil {
+			return nil, fmt.Errorf("read memory events baseline: %w", err)
+		}
+		if baseline.OOM != 0 || baseline.OOMKill != 0 || baseline.OOMGroupKill != 0 {
+			return nil, fmt.Errorf("cgroup %q is not fresh: memory events %+v", path, baseline)
+		}
+		group.memoryBaseline = &baseline
+	}
+
 	success = true
 
-	return &Group{
-		path: path,
-	}, nil
+	return group, nil
+}
+
+// MemoryEvents reads the group's current memory.events counters.
+func (g *Group) MemoryEvents() (MemoryEvents, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, "memory.events"))
+	if err != nil {
+		return MemoryEvents{}, fmt.Errorf("read memory.events: %w", err)
+	}
+	return parseMemoryEvents(string(data))
+}
+
+// MemoryBaseline returns memory.events captured at creation, or false when
+// the group has no memory limit.
+func (g *Group) MemoryBaseline() (MemoryEvents, bool) {
+	if g.memoryBaseline == nil {
+		return MemoryEvents{}, false
+	}
+	return *g.memoryBaseline, true
+}
+
+func parseMemoryEvents(data string) (MemoryEvents, error) {
+	var ev MemoryEvents
+	fields := map[string]*uint64{
+		"low": &ev.Low, "high": &ev.High, "max": &ev.Max,
+		"oom": &ev.OOM, "oom_kill": &ev.OOMKill, "oom_group_kill": &ev.OOMGroupKill,
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(data, "\n") {
+		parts := strings.Fields(line)
+		if len(parts) == 0 {
+			continue
+		}
+		if len(parts) != 2 {
+			return MemoryEvents{}, fmt.Errorf("invalid memory.events line %q", line)
+		}
+		target, known := fields[parts[0]]
+		if !known {
+			continue // e.g. sock_throttled on newer kernels
+		}
+		value, err := strconv.ParseUint(parts[1], 10, 64)
+		if err != nil {
+			return MemoryEvents{}, fmt.Errorf("invalid memory.events %s value %q", parts[0], parts[1])
+		}
+		*target = value
+		seen[parts[0]] = true
+	}
+	// oom_group_kill exists only on newer kernels; the others are required.
+	for _, required := range []string{"oom", "oom_kill"} {
+		if !seen[required] {
+			return MemoryEvents{}, fmt.Errorf("memory.events has no %s field", required)
+		}
+	}
+	return ev, nil
 }
 
 func (g *Group) Open() (*os.File, error) {
