@@ -46,7 +46,7 @@ var taskTransitions = map[State][]State{
 	StateCreated:    {StateValidating},
 	StateValidating: {StatePreparing, StateFailed},
 	StatePreparing:  {StateStarting, StateCleaning},
-	StateStarting:   {StateRunning, StateStopping, StateCleaning},
+	StateStarting:   {StateRunning, StateStopping},
 	StateRunning:    {StateDraining, StateStopping, StateCleaning},
 	StateDraining:   {StateCleaning, StateStopping},
 	StateStopping:   {StateCleaning},

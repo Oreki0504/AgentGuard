@@ -51,7 +51,7 @@ func TestRequestFromSpec(t *testing.T) {
 	}
 
 	// The Runtime enforces the deadline through the context, measured from
-	// the start of Run, so the request itself carries no timeout.
+	// Workload creation, so the request itself carries no timeout.
 	if req.Timeout != 0 {
 		t.Fatalf(
 			"unexpected timeout: got %v, want 0",
@@ -224,8 +224,8 @@ func TestRuntimeRunFinishesWorkload(t *testing.T) {
 		)
 	}
 
-	if !group.killCalled {
-		t.Fatal("expected cgroup Kill to be called")
+	if group.killCalled {
+		t.Fatal("empty cgroup must not require Kill")
 	}
 
 	if !group.waitEmptyCalled {
@@ -654,7 +654,7 @@ func assertProcessNotRunning(t *testing.T, pid int) {
 
 	data, err := os.ReadFile(statusPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
 			return
 		}
 
@@ -738,7 +738,9 @@ func TestRuntimeRecordsNormalLifecycleEvents(t *testing.T) {
 	got := eventTypes(events)
 
 	want := []audit.EventType{
+		audit.EventWorkloadValidating,
 		audit.EventWorkloadPreparing,
+		audit.EventWorkloadStarting,
 		audit.EventWorkloadStarted,
 		audit.EventCleanupStarted,
 		audit.EventWorkloadFinished,
@@ -803,9 +805,11 @@ func TestRuntimeRecordsTimeoutLifecycleEvents(t *testing.T) {
 	got := eventTypes(events)
 
 	want := []audit.EventType{
+		audit.EventWorkloadValidating,
 		audit.EventWorkloadPreparing,
+		audit.EventWorkloadStarting,
 		audit.EventWorkloadStarted,
-		audit.EventWorkloadTerminating,
+		audit.EventWorkloadStopping,
 		audit.EventCleanupStarted,
 		audit.EventWorkloadFailed,
 	}
@@ -861,10 +865,6 @@ func TestRuntimeReportsCleaningTransitionFailure(t *testing.T) {
 		"transition workload to cleaning",
 	) {
 		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if !group.killCalled {
-		t.Fatal("expected cgroup cleanup despite transition failure")
 	}
 
 	if !group.waitEmptyCalled {

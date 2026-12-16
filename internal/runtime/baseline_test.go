@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -250,6 +251,10 @@ func TestRunRejectsBaselineBeforeCreatingResources(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing workload_rejected event: %+v", *events)
+	}
+	wantEvents := []audit.EventType{audit.EventWorkloadValidating, audit.EventWorkloadRejected, audit.EventWorkloadFailed}
+	if got := eventTypes(*events); !reflect.DeepEqual(got, wantEvents) {
+		t.Fatalf("rejection audit sequence = %v, want %v", got, wantEvents)
 	}
 }
 

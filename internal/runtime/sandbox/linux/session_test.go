@@ -1,11 +1,32 @@
 package linux
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 )
+
+func TestSessionCloseAfterCanceledNextAtEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// EOF lets Next return before the cancellation callback finishes.
+	// Under -race, closing the session must not race with that callback.
+	for range 100 {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		s := Session{read: r}
+		_, err = s.Next(ctx)
+		s.Close()
+		if err != context.Canceled {
+			t.Fatalf("Next at EOF with canceled context returned %v, want context.Canceled", err)
+		}
+	}
+}
 
 func TestSessionOwnsBootstrapAndChildDescriptors(t *testing.T) {
 	for _, mode := range []string{"started", "not-started", "invalid-config", "source-failure"} {

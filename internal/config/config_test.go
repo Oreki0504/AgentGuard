@@ -50,6 +50,11 @@ func TestParseRejectsMistakes(t *testing.T) {
 		"bad duration":     `{"defaults": {"timeout": "two minutes"}}`,
 		"negative tasks":   `{"limits": {"max_tasks": -1}}`,
 		"negative cpu":     `{"defaults": {"cpu": -0.5}}`,
+		"overflow cpu":     `{"defaults": {"cpu": 1e30}}`,
+		"overflow limit":   `{"limits": {"max_cpu": 1e308}}`,
+		"sub-millicore":    `{"limits": {"max_cpu": 0.0004}}`,
+		"underflow cpu":    `{"limits": {"max_cpu": 1e-999}}`,
+		"string cpu":       `{"defaults": {"cpu": "1.5"}}`,
 		"negative grace":   `{"lifecycle": {"termination_grace": "-1s"}}`,
 		"unknown policy":   `{"lifecycle": {"on_guest_exit": "ignore"}}`,
 		"trailing data":    `{} {}`,
@@ -61,6 +66,17 @@ func TestParseRejectsMistakes(t *testing.T) {
 	}
 	if f, err := Parse([]byte(`{}`)); err != nil || f.Limits.MaxMemory != 0 {
 		t.Fatalf("empty config must use defaults: %+v %v", f, err)
+	}
+}
+
+func TestCPUFromConfig(t *testing.T) {
+	f, err := Parse([]byte(`{"limits":{"max_cpu":1.001},"defaults":{"cpu":0.25}}`))
+	if err != nil || f.Limits.MaxCPU.MilliCores() != 1001 || f.Defaults.CPU.MilliCores() != 250 {
+		t.Fatalf("fractional CPU: %+v, %v", f, err)
+	}
+	f, err = Parse([]byte(`{"limits":{"max_cpu":0},"defaults":{"cpu":0.0e-2}}`))
+	if err != nil || f.Limits.MaxCPU != 0 || f.Defaults.CPU != 0 {
+		t.Fatalf("zero should select defaults: %+v, %v", f, err)
 	}
 }
 
@@ -82,7 +98,7 @@ func TestLoadOrder(t *testing.T) {
 	path := writeConfig(t, dir, `{"defaults": {"tasks": 64}}`, 0o600)
 
 	l, err := Load(path, env(nil))
-	if err != nil || l.Path != path || l.File.Defaults.Tasks != 64 || l.Source() != "config: "+path {
+	if err != nil || l.Path != path || l.CandidatePath != path || l.File.Defaults.Tasks != 64 || l.Source() != "config: "+path {
 		t.Fatalf("explicit: %+v %v", l, err)
 	}
 	l, err = Load("", env(map[string]string{"AGENTGUARD_CONFIG": path}))
@@ -99,8 +115,9 @@ func TestLoadOrder(t *testing.T) {
 		t.Fatalf("xdg: %+v %v", l, err)
 	}
 	// Missing optional file: built-in defaults.
-	l, err = Load("", env(map[string]string{"HOME": t.TempDir()}))
-	if err != nil || l.Path != "" || l.Source() != "default" {
+	home := t.TempDir()
+	l, err = Load("", env(map[string]string{"HOME": home}))
+	if err != nil || l.Path != "" || l.Source() != "default" || l.CandidatePath != filepath.Join(home, ".config", "agentguard", "config.json") {
 		t.Fatalf("default: %+v %v", l, err)
 	}
 	// Missing explicitly named file: error.
@@ -142,6 +159,36 @@ func TestWithin(t *testing.T) {
 	inner := filepath.Join(dir, "a", "config.json")
 	if !Within(inner, dir) || !Within(dir, dir) || Within(dir+"-other/x", dir) || Within("/etc/passwd", dir) {
 		t.Fatal("Within is wrong")
+	}
+}
+
+func TestWithinMissingConfigThroughSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	via := filepath.Join(dir, "via")
+	if err := os.Mkdir(via, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	link := filepath.Join(via, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("via/link", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "alias", "agentguard", "config.json")
+	if !Within(path, target) || !Within(path, via) || !Within(path, dir) || !Within(path, "/") || Within(path, t.TempDir()) {
+		t.Fatal("expected protection for the link and its target, even when the config directory is missing")
+	}
+}
+
+func TestWithinFailsClosedOnSymlinkLoop(t *testing.T) {
+	loop := filepath.Join(t.TempDir(), "loop")
+	if err := os.Symlink("loop", loop); err != nil {
+		t.Fatal(err)
+	}
+	if !Within(filepath.Join(loop, "config.json"), t.TempDir()) {
+		t.Fatal("allowed writable mount despite an unresolvable config path")
 	}
 }
 

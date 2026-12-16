@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -96,15 +97,21 @@ func cmdDoctor(args []string, d deps) int {
 		for _, w := range c.Warnings {
 			r.add("host", "warning", statusWarn, "%s", w)
 		}
-		if a, err := d.host.Availability(root); err == nil {
-			r.add("host", "available now", statusInfo, "memory %s, PIDs %.0f (affects admission of new runs only)",
-				hostcheck.FormatBytes(a.MemoryBytes.Value), a.PIDs.Value)
+		if a, err := d.host.Availability(root); err != nil {
+			r.add("host", "available now", statusWarn, "cannot check admission: %v", err)
+		} else {
+			state := statusInfo
+			if a.PIDs.Value < agruntime.MinTasks {
+				state = statusWarn
+			}
+			r.add("host", "available now", state, "memory %s, PIDs %.0f (limited by %s, affects admission of new runs only)",
+				hostcheck.FormatBytes(a.MemoryBytes.Value), a.PIDs.Value, a.PIDs.Source)
 		}
 	}
 
 	// Delegated cgroup root used by sandbox runs.
 	if *cgroupRoot == "" {
-		r.add("cgroup", "root", statusFail, "AGENTGUARD_CGROUP_ROOT (or --cgroup-root) is not set; sandbox runs need a delegated cgroup v2 root")
+		r.add("cgroup", "root", statusFail, "%s", missingCgroupRoot)
 	} else if rootErr == nil {
 		if err := syscall.Access(root, 2 /* W_OK */); err != nil {
 			r.add("cgroup", "root", statusFail, "%s is not writable: %v", root, err)
@@ -127,6 +134,7 @@ func cmdDoctor(args []string, d deps) int {
 			r.add("cgroup", "controllers", statusFail, "subtree_control lacks %v (have %q)", missing, strings.TrimSpace(string(data)))
 		} else {
 			r.add("cgroup", "controllers", statusOK, "cpu memory pids enabled")
+			checkSwapControl(&r, root, root == "/sys/fs/cgroup")
 		}
 	}
 
@@ -151,19 +159,7 @@ func cmdDoctor(args []string, d deps) int {
 	} else {
 		r.add("apparmor", "profile file", statusOK, "%s", apparmorProfileFile)
 	}
-	if entries, err := os.ReadDir(apparmorProfilesDir); err != nil {
-		r.add("apparmor", "profile loaded", statusWarn, "unknown (cannot read %s without root)", apparmorProfilesDir)
-	} else {
-		loaded := false
-		for _, e := range entries {
-			loaded = loaded || strings.HasPrefix(e.Name(), "agentguard-launcher.")
-		}
-		if loaded {
-			r.add("apparmor", "profile loaded", statusOK, "agentguard-launcher")
-		} else {
-			r.add("apparmor", "profile loaded", statusFail, "agentguard-launcher is not loaded")
-		}
-	}
+	checkAppArmorProfiles(&r, apparmorProfilesDir)
 	if data, err := os.ReadFile(usernsRestrictPath); err == nil {
 		r.add("apparmor", "userns restriction", statusInfo, "apparmor_restrict_unprivileged_userns=%s", strings.TrimSpace(string(data)))
 	}
@@ -205,6 +201,41 @@ func cmdDoctor(args []string, d deps) int {
 	return 0
 }
 
+// memory.swap.max is a non-root memory controller file. At the hierarchy
+// root, inspect an existing child with the memory controller instead of
+// creating a probe cgroup. The runtime still requires the actual write.
+func checkSwapControl(r *report, root string, hierarchyRoot bool) {
+	dir := root
+	if hierarchyRoot {
+		dir = memoryChild(root)
+		if dir == "" {
+			r.add("cgroup", "memory.swap.max", statusWarn, "unknown (no visible child with memory.max)")
+			return
+		}
+	}
+	path := filepath.Join(dir, "memory.swap.max")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		r.add("cgroup", "memory.swap.max", statusFail, "%s is missing, sandbox runs require swap control", path)
+	} else if err != nil {
+		r.add("cgroup", "memory.swap.max", statusWarn, "unknown (%v)", err)
+	} else {
+		r.add("cgroup", "memory.swap.max", statusOK, "available at %s", path)
+	}
+}
+
+func memoryChild(root string) string {
+	entries, _ := os.ReadDir(root)
+	for _, e := range entries {
+		if e.IsDir() {
+			dir := filepath.Join(root, e.Name())
+			if _, err := os.Stat(filepath.Join(dir, "memory.max")); err == nil {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
 func describeLimits(r *report, loaded config.Loaded, root string, d deps) {
 	f := loaded.File
 	rt, err := agruntime.New(agruntime.Config{
@@ -212,7 +243,7 @@ func describeLimits(r *report, loaded config.Loaded, root string, d deps) {
 		Host:       d.host,
 		Baseline: agruntime.Baseline{
 			MaxTimeout: time.Duration(f.Limits.MaxTimeout), MaxMemoryBytes: int64(f.Limits.MaxMemory),
-			HostReserveBytes: int64(f.Limits.HostReserve), MaxTasks: f.Limits.MaxTasks, MaxCPUMilliCores: cores(f.Limits.MaxCPU),
+			HostReserveBytes: int64(f.Limits.HostReserve), MaxTasks: f.Limits.MaxTasks, MaxCPUMilliCores: f.Limits.MaxCPU.MilliCores(),
 		},
 		Admission: agruntime.Admission{MinFreeMemoryBytes: int64(f.Admission.MinFreeMemory)},
 		Lifecycle: agruntime.Lifecycle{OnGuestExit: f.Lifecycle.OnGuestExit, TerminationGrace: time.Duration(f.Lifecycle.TerminationGrace)},

@@ -41,7 +41,7 @@ func inspectLaunchConfig(t *testing.T, f *os.File) linux.Config {
 }
 
 func TestSandboxLifecycleRequiresReady(t *testing.T) {
-	for _, mode := range []string{"success", "exec-error", "early-exit", "missing-exit"} {
+	for _, mode := range []string{"success", "exec-error", "early-exit", "invalid-ready", "missing-exit"} {
 		t.Run(mode, func(t *testing.T) {
 			w, err := workload.New("sandbox-"+mode, testSpec(workload.Spec{Command: "/bin/sh", Args: []string{"-c", "exit 42"}, Env: []string{"SECRET=not-for-audit"}}))
 			if err != nil {
@@ -60,6 +60,9 @@ func TestSandboxLifecycleRequiresReady(t *testing.T) {
 				}
 				if mode == "exec-error" {
 					linux.WriteMessage(req.ExtraFiles[1], linux.Message{Version: linux.Version, Type: "ERROR", Stage: "exec", Reason: "failed"})
+				}
+				if mode == "invalid-ready" {
+					linux.WriteMessage(req.ExtraFiles[1], linux.Message{Version: linux.Version, Type: linux.MessageExit, ExitCode: exitCode(0)})
 				}
 				if mode == "success" || mode == "missing-exit" {
 					linux.WriteMessage(req.ExtraFiles[1], linux.Message{Version: linux.Version, Type: "READY"})
@@ -96,12 +99,15 @@ func TestSandboxLifecycleRequiresReady(t *testing.T) {
 			} else if err == nil || w.State() != workload.StateFailed {
 				t.Fatalf("state=%s err=%v", w.State(), err)
 			}
-			if mode == "exec-error" || mode == "early-exit" {
+			if mode == "invalid-ready" && (result.Reason != ReasonProtocolError || !hasEvent(events, audit.EventWorkloadStopping, ReasonProtocolError)) {
+				t.Fatalf("invalid startup message misclassified: result=%+v events=%+v", result, events)
+			}
+			if mode == "exec-error" || mode == "early-exit" || mode == "invalid-ready" {
 				if !w.StartedAt().IsZero() {
 					t.Fatal("setup failure emitted Started")
 				}
 			}
-			if !group.killCalled || !group.waitEmptyCalled || !group.removeCalled {
+			if !group.waitEmptyCalled || !group.removeCalled {
 				t.Fatal("incomplete cgroup cleanup")
 			}
 			if _, err := os.Stat(allocated); !os.IsNotExist(err) {
@@ -120,9 +126,14 @@ type cleanupFaultGroup struct {
 	fakeCgroupGroup
 	waitErr, killErr, removeErr error
 	onWait                      func(context.Context)
+	killCalls                   int
 }
 
-func (g *cleanupFaultGroup) Kill() error { g.killCalled = true; return g.killErr }
+func (g *cleanupFaultGroup) Kill() error {
+	g.killCalled = true
+	g.killCalls++
+	return g.killErr
+}
 func (g *cleanupFaultGroup) WaitEmpty(ctx context.Context) error {
 	g.waitEmptyCalled = true
 	if g.onWait != nil {
@@ -227,6 +238,14 @@ func TestCleanupFailureIsAuditedAndFailsWorkload(t *testing.T) {
 			switch stage {
 			case "kill":
 				g.killErr = errors.New("kill failure")
+				waits := 0
+				g.onWait = func(context.Context) {
+					waits++
+					g.waitErr = nil
+					if waits == 1 {
+						g.waitErr = context.DeadlineExceeded
+					}
+				}
 			case "wait":
 				g.waitErr = errors.New("wait failure")
 			case "remove":
@@ -237,6 +256,10 @@ func TestCleanupFailureIsAuditedAndFailsWorkload(t *testing.T) {
 				execute: func(_ context.Context, req runner.Request) (runner.Result, error) {
 					if err := req.Hooks.OnStarted(1); err != nil {
 						return runner.Result{}, err
+					}
+					if stage == "kill" {
+						err := req.Hooks.OnTerminating(runner.TerminationTimeout)
+						return runner.Result{ExitCode: -1, TimedOut: true}, err
 					}
 					return runner.Result{ExitCode: 0}, nil
 				}}
@@ -253,6 +276,9 @@ func TestCleanupFailureIsAuditedAndFailsWorkload(t *testing.T) {
 			}
 			if !found {
 				t.Fatal("cleanup failure not audited")
+			}
+			if stage == "kill" && (g.killCalls != 2 || !g.removeCalled) {
+				t.Fatalf("cleanup did not retry the failed stop: kills=%d removed=%t", g.killCalls, g.removeCalled)
 			}
 		})
 	}

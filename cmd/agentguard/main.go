@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -35,10 +34,11 @@ const (
 	builtinTimeout = 2 * time.Minute
 	builtinMemory  = int64(1 << 30)
 	builtinTasks   = 256
-	builtinCPU     = 1.0
+	builtinCPU     = config.CPU(1)
 )
 
 const defaultLauncher = "/usr/local/libexec/agentguard-launcher"
+const missingCgroupRoot = "sandbox runs require a delegated cgroup v2 root. Set AGENTGUARD_CGROUP_ROOT or pass --cgroup-root"
 
 type workloadRunner interface {
 	Run(context.Context, *workload.Workload) (runner.Result, error)
@@ -118,7 +118,7 @@ func cmdRun(args []string, d deps) int {
 	fs.SetOutput(d.stderr)
 	configPath := fs.String("config", "", "configuration file (default $AGENTGUARD_CONFIG, then ~/.config/agentguard/config.json)")
 	sandbox := fs.Bool("sandbox", true, "deprecated: runs are sandboxed by default; use --unsafe-direct to opt out")
-	unsafeDirect := fs.Bool("unsafe-direct", false, "run directly on the host WITHOUT isolation or resource limits (development only)")
+	unsafeDirect := fs.Bool("unsafe-direct", false, "run directly on the host WITHOUT isolation or cgroup limits (development only)")
 	cgroupRoot := fs.String("cgroup-root", d.getenv("AGENTGUARD_CGROUP_ROOT"), "delegated cgroup v2 root")
 	launcher := fs.String("launcher", defaultLauncher, "trusted installed launcher")
 	workspace := fs.String("workspace", "", "host directory exposed at /workspace (canonical path)")
@@ -129,7 +129,12 @@ func cmdRun(args []string, d deps) int {
 	timeout := fs.Duration("timeout", 0, "run deadline, measured from start (default defaults.timeout or 2m; at most limits.max_timeout)")
 	memory := fs.String("memory", "", "memory limit such as 512MiB (default defaults.memory or 1GiB)")
 	tasks := fs.Int("tasks", 0, "processes and threads, cgroup pids.max, 16-1024 (default defaults.tasks or 256)")
-	cpu := fs.Float64("cpu", 0, "CPU cores such as 0.5 (default defaults.cpu or 1)")
+	var cpu config.CPU
+	fs.Func("cpu", "CPU cores such as 0.5 (default defaults.cpu or 1)", func(value string) error {
+		var err error
+		cpu, err = config.ParseCPU(value)
+		return err
+	})
 	onGuestExit := fs.String("on-guest-exit", "", "wait or terminate background processes after the command exits (default lifecycle.on_guest_exit)")
 	var env environmentFlags
 	fs.Var(&env, "env", "explicit KEY=value (repeatable)")
@@ -166,6 +171,10 @@ func cmdRun(args []string, d deps) int {
 		fmt.Fprintf(d.stderr, "agentguard: %v\nagentguard: run \"agentguard doctor\" for details\n", err)
 		return exitUnavailable
 	}
+	if !*unsafeDirect && *cgroupRoot == "" {
+		fmt.Fprintln(d.stderr, "agentguard:", missingCgroupRoot)
+		return exitUsage
+	}
 
 	loaded, err := config.Load(*configPath, d.getenv)
 	if err != nil {
@@ -187,9 +196,9 @@ func cmdRun(args []string, d deps) int {
 			fmt.Fprintf(d.stderr, "agentguard: %s: %v\n", exposure.flag, err)
 			return exitUsage
 		}
-		// Code inside the sandbox must not be able to edit its own limits.
-		if !exposure.readOnly && loaded.Path != "" && config.Within(loaded.Path, source) {
-			fmt.Fprintf(d.stderr, "agentguard: config %s is inside writable %s %s\n", loaded.Path, exposure.flag, source)
+		// A guest must not edit or create the configuration for later runs.
+		if path := loaded.CandidatePath; !exposure.readOnly && path != "" && config.Within(path, source) {
+			fmt.Fprintf(d.stderr, "agentguard: config %s may be inside writable %s %s\n", path, exposure.flag, source)
 			return exitUsage
 		}
 		mounts = append(mounts, linux.BindMount{Source: source, Target: exposure.target, ReadOnly: exposure.readOnly})
@@ -199,10 +208,11 @@ func cmdRun(args []string, d deps) int {
 	defer stop()
 
 	if *unsafeDirect {
-		fmt.Fprintln(d.stderr, "agentguard: WARNING: --unsafe-direct runs the command on the host without isolation or resource limits")
-		limit := time.Duration(f.Limits.MaxTimeout)
-		if limit == 0 {
-			limit = agruntime.MaxTimeoutCeiling
+		fmt.Fprintln(d.stderr, "agentguard: WARNING: --unsafe-direct runs the command on the host without isolation or cgroup limits")
+		limit, err := agruntime.ResolveMaxTimeout(time.Duration(f.Limits.MaxTimeout))
+		if err != nil {
+			fmt.Fprintf(d.stderr, "agentguard: %v (settings from %s)\n", err, loaded.Source())
+			return exitUsage
 		}
 		runTimeout, err := pickDuration(set["timeout"], *timeout, time.Duration(f.Defaults.Timeout), builtinTimeout, limit)
 		if err == nil && (runTimeout <= 0 || runTimeout > limit) {
@@ -223,7 +233,7 @@ func cmdRun(args []string, d deps) int {
 		return 1
 	}
 	rt, err := d.newRuntime(agruntime.Config{
-		CgroupRoot: *cgroupRoot,
+		CgroupRoot: root,
 		Host:       d.host,
 		Sandbox:    &agruntime.SandboxConfig{Launcher: *launcher, Files: files, Mounts: mounts, StartupTimeout: *startupTimeout},
 		Baseline: agruntime.Baseline{
@@ -231,7 +241,7 @@ func cmdRun(args []string, d deps) int {
 			MaxMemoryBytes:   int64(f.Limits.MaxMemory),
 			HostReserveBytes: int64(f.Limits.HostReserve),
 			MaxTasks:         f.Limits.MaxTasks,
-			MaxCPUMilliCores: cores(f.Limits.MaxCPU),
+			MaxCPUMilliCores: f.Limits.MaxCPU.MilliCores(),
 		},
 		Admission: agruntime.Admission{MinFreeMemoryBytes: int64(f.Admission.MinFreeMemory)},
 		Lifecycle: agruntime.Lifecycle{OnGuestExit: f.Lifecycle.OnGuestExit,
@@ -270,7 +280,8 @@ func cmdRun(args []string, d deps) int {
 	taskCount, err := pickInt64(set["tasks"], int64(*tasks), int64(f.Defaults.Tasks), builtinTasks, int64(b.MaxTasks), "tasks")
 	pickErr(err)
 	spec.Resources.MaxTasks = int(taskCount)
-	cpuMilli, err := pickInt64(set["cpu"], int64(cores(*cpu)), int64(cores(f.Defaults.CPU)), int64(cores(builtinCPU)), int64(b.MaxCPUMilliCores), "cpu")
+	cpuMilli, err := pickInt64(set["cpu"], int64(cpu.MilliCores()), int64(f.Defaults.CPU.MilliCores()),
+		int64(builtinCPU.MilliCores()), int64(b.MaxCPUMilliCores), "cpu")
 	pickErr(err)
 	spec.Resources.CPUMilliCores = int(cpuMilli)
 	if len(errs) > 0 {
@@ -303,8 +314,6 @@ func canonical(path string) (string, error) {
 	}
 	return abs, nil
 }
-
-func cores(c float64) int { return int(math.Round(c * 1000)) }
 
 func pickDuration(explicit bool, flagValue, configured, builtin, limit time.Duration) (time.Duration, error) {
 	switch {
@@ -350,9 +359,8 @@ func reportResult(result runner.Result, err error, stdout, stderr io.Writer) int
 
 	if err != nil {
 		fmt.Fprintf(stderr, "agentguard: %v\n", err)
-		return 1
 	}
-	if result.TimedOut {
+	if !result.CleanupFailed && result.TimedOut {
 		if result.Reason == agruntime.ReasonDrainTimeout {
 			fmt.Fprintf(stderr, "agentguard: command exited with %d, but its background processes did not finish before the timeout\n", result.ExitCode)
 		} else {
@@ -360,12 +368,19 @@ func reportResult(result runner.Result, err error, stdout, stderr io.Writer) int
 		}
 		return exitTimeout
 	}
-	if result.Canceled {
+	if !result.CleanupFailed && result.Canceled {
 		fmt.Fprintln(stderr, "agentguard: canceled")
 		return exitCanceled
 	}
 	if result.Reason != "" && result.Reason != agruntime.ReasonGuestExited {
-		fmt.Fprintf(stderr, "agentguard: run failed: %s %s\n", result.Reason, result.Detail)
+		fmt.Fprintf(stderr, "agentguard: run failed: %s", result.Reason)
+		if result.Detail != "" {
+			fmt.Fprintf(stderr, " %s", result.Detail)
+		}
+		fmt.Fprintln(stderr)
+		return 1
+	}
+	if err != nil || result.CleanupFailed {
 		return 1
 	}
 	if result.ExitCode == -1 && result.Signal > 0 {

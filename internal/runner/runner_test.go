@@ -215,7 +215,8 @@ func TestRunKillsChildProcessesOnTimeout(t *testing.T) {
 
 		status, readErr := os.ReadFile(statusPath)
 		if readErr != nil {
-			if os.IsNotExist(readErr) {
+			// procfs may lose the task after open but before read.
+			if os.IsNotExist(readErr) || errors.Is(readErr, syscall.ESRCH) {
 				break
 			}
 

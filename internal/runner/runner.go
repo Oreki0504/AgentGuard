@@ -74,14 +74,19 @@ type Result struct {
 	Reason string
 	// Detail refines Reason, e.g. a failure stage or OOM scope.
 	Detail string
+	// CleanupFailed preserves the run reason while reporting cleanup errors.
+	CleanupFailed bool
+	// ResourcesRetained means cleanup left a cgroup or rootfs for recovery.
+	ResourcesRetained bool
 }
 
 type TerminationReason string
 
 const (
-	TerminationTimeout  TerminationReason = "timeout"
-	TerminationCanceled TerminationReason = "canceled"
-	TerminationStartup  TerminationReason = "startup_failed"
+	TerminationTimeout        TerminationReason = "timeout"
+	TerminationCanceled       TerminationReason = "canceled"
+	TerminationStartup        TerminationReason = "startup_failed"
+	TerminationStartupTimeout TerminationReason = "startup_timeout"
 )
 
 func Run(ctx context.Context, req Request) (Result, error) {
@@ -214,6 +219,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		if readyErr != nil {
 			var hookErr error
 			reason := TerminationStartup
+			if errors.Is(readyErr, context.DeadlineExceeded) {
+				reason = TerminationStartupTimeout
+			}
 			if errors.Is(ctx.Err(), context.Canceled) {
 				reason = TerminationCanceled
 			}

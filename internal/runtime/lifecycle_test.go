@@ -3,7 +3,9 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -41,7 +43,12 @@ func sandboxDrainRuntime(t *testing.T, messages []linux.Message, act func(req ru
 	var events []audit.Event
 	var current *workload.Workload
 	rt, _, _ := newTestRuntime(func(ctx context.Context, req runner.Request) (runner.Result, error) {
-		status := req.ExtraFiles[1]
+		fd, err := syscall.Dup(int(req.ExtraFiles[1].Fd()))
+		if err != nil {
+			return runner.Result{}, err
+		}
+		status := os.NewFile(uintptr(fd), "fake-launcher-status")
+		defer status.Close()
 		all := append([]linux.Message{{Version: linux.Version, Type: linux.MessageReady}}, messages...)
 		for _, m := range all {
 			if err := linux.WriteMessage(status, m); err != nil {
@@ -85,7 +92,7 @@ func TestSandboxDrainWaitsForDescendants(t *testing.T) {
 	if err != nil || w.State() != workload.StateFinished || result.ExitCode != 3 || !result.GuestExited || result.DescendantsKilled {
 		t.Fatalf("result=%+v state=%s err=%v", result, w.State(), err)
 	}
-	if !hasEvent(*events, audit.EventWorkloadDraining, "") || hasEvent(*events, audit.EventWorkloadTerminating, "") {
+	if !hasEvent(*events, audit.EventWorkloadDraining, "") || hasEvent(*events, audit.EventWorkloadStopping, "") {
 		t.Fatalf("events = %+v", *events)
 	}
 }
@@ -106,10 +113,10 @@ func TestSandboxDrainTimeoutKeepsGuestExitCode(t *testing.T) {
 	if err != nil || w.State() != workload.StateFailed || w.Reason() != ReasonDrainTimeout {
 		t.Fatalf("state=%s reason=%s err=%v", w.State(), w.Reason(), err)
 	}
-	if !result.TimedOut || !result.GuestExited || result.ExitCode != 3 || !result.DescendantsKilled || result.Reason != ReasonDrainTimeout {
+	if !result.TimedOut || !result.GuestExited || result.ExitCode != 3 || result.DescendantsKilled || result.Reason != ReasonDrainTimeout {
 		t.Fatalf("result = %+v", result)
 	}
-	if !hasEvent(*events, audit.EventWorkloadTerminating, ReasonDrainTimeout) || !hasEvent(*events, audit.EventDescendantsKilled, "") {
+	if !hasEvent(*events, audit.EventWorkloadStopping, ReasonDrainTimeout) || hasEvent(*events, audit.EventDescendantsKilled, "") {
 		t.Fatalf("events = %+v", *events)
 	}
 }
@@ -145,8 +152,7 @@ func TestSpecOverridesGuestExitPolicy(t *testing.T) {
 	}
 }
 
-func TestRunDeadlineIsMeasuredFromStart(t *testing.T) {
-	start := time.Now()
+func TestRunDeadlineIsMeasuredFromCreated(t *testing.T) {
 	var deadline time.Time
 	rt, _, _ := newTestRuntime(func(ctx context.Context, req runner.Request) (runner.Result, error) {
 		var ok bool
@@ -159,8 +165,8 @@ func TestRunDeadlineIsMeasuredFromStart(t *testing.T) {
 	spec.Timeout = 3 * time.Second
 	w, _ := workload.New("deadline", spec)
 	rt.Run(context.Background(), w)
-	if deadline.Before(start.Add(3*time.Second)) || deadline.After(time.Now().Add(3*time.Second)) {
-		t.Fatalf("deadline %v not measured from Run start %v", deadline, start)
+	if want := w.CreatedAt().Add(spec.Timeout); !deadline.Equal(want) {
+		t.Fatalf("deadline %v, want CREATED + timeout %v", deadline, want)
 	}
 }
 
@@ -250,6 +256,7 @@ func TestClassifyUsesOOMEvidence(t *testing.T) {
 	// OOM before our stop decision is the root cause.
 	lc := newLC()
 	lc.stopReason, lc.stopEvents = ReasonTimeout, &killed
+	lc.stopHadDeathEvidence = true
 	if o := lc.classify(nil, -1, &killed); o.reason != ReasonOOMKilled || o.detail != "oom_scope=workload" {
 		t.Fatalf("oom before stop: %+v", o)
 	}
@@ -267,8 +274,8 @@ func TestClassifyUsesOOMEvidence(t *testing.T) {
 		t.Fatalf("unexpected end with oom: %+v", o)
 	}
 	external := cgroupv2.MemoryEvents{OOMKill: 2, OOMGroupKill: 1}
-	if o := newLC().classify(nil, -1, &external); o.detail != "oom_scope=external" {
-		t.Fatalf("external oom scope: %+v", o)
+	if o := newLC().classify(nil, -1, &external); o.detail != "oom_scope=unknown" {
+		t.Fatalf("unavailable ancestor snapshot: %+v", o)
 	}
 
 	// Without evidence a vanished launcher is launcher_lost.

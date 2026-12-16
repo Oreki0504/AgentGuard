@@ -420,20 +420,40 @@ Rules:
 - Rejection happens in VALIDATING, before any resource exists, and is the
   only path that skips CLEANING. Every later failure passes through CLEANING,
   and resources are released only after the cgroup reports `populated 0`.
-- STOPPING is irreversible. A guest exit observed while stopping only records
-  the exit code.
-- The deadline (`timeout`) is measured from the start of the run. DRAINING
-  never extends it.
+- A deadline or cancellation before the child starts goes directly from
+  PREPARING to CLEANING and retains the `timeout` or `canceled` reason.
+- STOPPING is irreversible. A guest exit observed while stopping preserves
+  the stop reason and records the exit code and any remaining descendants.
+- The deadline (`timeout`) is measured from Workload creation, so validation,
+  preparation and startup consume the same budget as RUNNING and DRAINING.
+  DRAINING never extends it.
 - Under `on_guest_exit=terminate`, leftover descendants are stopped as soon
   as the guest exits; that run ends FINISHED with reason `guest_exited`.
 - A non-zero guest exit is still FINISHED. Terminal states carry a reason
   (`timeout`, `drain_timeout`, `canceled`, `oom_killed`, `launcher_lost`,
-  `rejected_baseline`, `cleanup_failed`, ...) and results report
+  `rejected_baseline`, ...) and results report
   `GuestExited`, `DescendantsKilled` and the guest exit code separately.
+- `DescendantsKilled` and the `descendants_killed` audit event mean that
+  leftover descendants required SIGKILL. Processes that exit during the
+  SIGTERM grace period leave this flag false.
+- Cleanup failure makes the terminal state FAILED and retains the existing
+  root-cause reason. It adds `cleanup_failed` and, when resources could not
+  safely be removed, `resources_retained=true`. When cleanup is the only
+  failure, the reason is `cleanup_failed`.
 - Reasons are assigned from causal evidence once the cgroup is empty, not by
   a fixed priority. OOM is the cause only if the workload's `oom_kill` or
   `oom_group_kill` counters rose above their creation-time baseline before
-  AgentGuard decided to stop it.
+  AgentGuard decided to stop it and an abnormal exit supports that cause.
+  A kill counter that rises only after that decision is recorded as
+  `oom_during_stop=true`, preserving the stop reason.
+- OOM scope is `workload` when its own `oom` counter increases, `ancestor`
+  when a visible ancestor's local OOM counter increases, and `system` when
+  complete visible snapshots exclude both. Unreadable or incomplete
+  evidence produces `unknown`; cgroup namespaces may hide external limits.
+- One Runtime event loop serializes launcher messages, execution results and
+  stop decisions. The Runner waits for the termination grace period while
+  the event loop continues reading status. Every state change is audited, including
+  `workload_validating`, `workload_starting` and `workload_stopping`.
 
 A denied ToolRequest does not create a Workload.
 
@@ -556,8 +576,12 @@ The Runtime enforces the baseline in code (`internal/runtime/baseline.go`):
   (MemAvailable, `memory.current`, `pids.current`; swap not counted) only
   decides whether a new run is admitted: it is rejected while free memory is
   below `min_free_memory` (default 512 MiB) or too few PIDs remain.
-  Admission is best effort; per-workload `memory.max` and the delegated
-  root's own limits are the hard bounds.
+  PID headroom also accounts for `threads-max`, recyclable IDs below
+  `pid_max` and the soft `RLIMIT_NPROC` for the real UID. Near exhaustion,
+  the probe counts visible thread IDs or real-UID threads in procfs.
+  Namespace boundaries, visibility restrictions and concurrent exits make
+  these estimates approximate. Per-workload `memory.max` and the delegated
+  root's own limits remain the hard bounds.
 - **Group OOM kill.** Every workload cgroup sets `memory.oom.group=1`, and
   its `memory.events` must be zero at creation.
 
@@ -651,6 +675,11 @@ cgroup at process creation. The launcher validates its exact AppArmor enforce
 label and absence of stacking, then re-executes itself with user, mount and PID
 namespaces and explicit UID/GID mappings.
 
+Both launcher stages check that every required descriptor slot survived exec
+before accepting the source handles. They reject missing slots and descriptors
+already marked close-on-exec, then mark all non-stdio descriptors close-on-exec.
+Only the explicit child descriptor list is passed through the next exec.
+
 The child is trusted Go PID1. On a locked OS thread, it builds a private tmpfs
 root, copies Bootstrap and approved tools, binds explicit directories and mounts
 guest proc. Authorized bind sources are reopened in the new mount namespace and
@@ -675,9 +704,10 @@ after PID1 verifies the expected Guest PTRACE_EVENT_EXEC, matches its former
 TID and successfully detaches/resumes it. Bootstrap's initial exec stop is a
 separate event and cannot produce READY. The outer contract is version 3
 (adding GUEST_EXITED, EXIT.descendants_killed and the guest-exit policy);
-mixed-version components fail closed. EOF is always a protocol failure when a
-required message has not been received. A guest nonzero exit is a normal
-FINISHED result, while launcher/init failure is FAILED.
+mixed-version components fail closed. Unexpected EOF after READY without EXIT
+is `launcher_lost`; malformed messages are `protocol_error`. Failure to reach
+READY remains a startup failure. A guest nonzero exit is a normal FINISHED
+result, while launcher/init failure is FAILED.
 
 After confirmation, the same PID1 reaper forwards signals and reaps all children,
 including adopted orphans. When the guest exits and no descendants remain,
@@ -687,9 +717,16 @@ SIGTERM, the grace period and SIGKILL (`terminate`). ECHILD proves the
 namespace is empty. `kill(-1)` is used only when running as namespace PID 1.
 There is no second tracer or reaper.
 
+The launcher and PID1 keep their signal subscriptions through process exit.
+This covers late signals between writing the terminal status and exiting.
+The outer launcher still requires a successful wait for PID1 before forwarding
+its EXIT frame.
+
 On deadline or cancellation the Runtime sends SIGTERM to the launcher, which
 forwards it to PID1, waits up to `termination_grace` (default 1s) for the
-cgroup to empty, then writes `cgroup.kill`.
+cgroup to empty, then writes `cgroup.kill` only if processes remain. EOF
+without EXIT, ERROR and malformed status messages stop the workload promptly;
+they do not wait for its execution deadline.
 
 Parent death propagates without the Runtime: the outer launcher and PID1
 each arm `PR_SET_PDEATHSIG(SIGKILL)` themselves after exec and then check a
@@ -709,8 +746,10 @@ the termination hook kills the cgroup and Runner's fallback targets only the
 direct child through `os.Process`; it sends no additional process-group signal.
 Runner exclusively owns the direct child's reap; hooks must not reap that PID.
 
-Cleanup releases host descriptor references, kills the entire cgroup, waits
-for `populated 0`, checks host mount references and allocation identity, then
+Cleanup releases host descriptor references and retries a cgroup kill when
+stopping has not completed or completion has not been confirmed. A completed
+workload only needs the final `populated 0` check, without an extra kill.
+Cleanup checks host mount references and allocation identity, then
 uses non-recursive removal for the rootfs before removing the empty cgroup.
 An independent bounded context controls cleanup. Unconfirmed live processes
 retain both cgroup and rootfs; unexpected rootfs contents or mounts retain the

@@ -124,7 +124,7 @@ func requestFromSpec(spec workload.Spec) runner.Request {
 
 // Run executes w as a Task: CREATED → VALIDATING → PREPARING → STARTING →
 // RUNNING → (DRAINING) → (STOPPING) → CLEANING → FINISHED or FAILED. The
-// deadline (spec.Timeout) is measured from the start of Run and is never
+// deadline (spec.Timeout) is measured from CREATED and is never
 // extended by DRAINING.
 func (r *Runtime) Run(
 	ctx context.Context,
@@ -137,12 +137,15 @@ func (r *Runtime) Run(
 		return runner.Result{}, fmt.Errorf("workload must be created before run: current state %s", state)
 	}
 	spec := w.Spec()
-	deadline := time.Now().Add(spec.Timeout)
+	deadline := w.CreatedAt().Add(spec.Timeout)
+	runCtx, cancelRun := context.WithDeadline(ctx, deadline)
+	defer cancelRun()
 
 	// VALIDATING: security baseline and admission, before any resource exists.
 	if err := w.Transition(workload.StateValidating); err != nil {
 		return runner.Result{}, err
 	}
+	r.record(audit.EventWorkloadValidating, w.ID(), 0, "")
 	if err := r.guard.admit(spec); err != nil {
 		reason, detail := ReasonRejectedBaseline, "uninitialized_runtime"
 		var rejected *RejectedError
@@ -166,9 +169,15 @@ func (r *Runtime) Run(
 	}
 	r.record(audit.EventWorkloadPreparing, w.ID(), 0, "")
 
+	if err := runCtx.Err(); err != nil {
+		return r.abortPreparing(w, nil, nil, err)
+	}
 	group, err := r.cgroups.Create(cgroupName(w.ID()), spec.Resources)
 	if err != nil {
 		return r.abortPreparing(w, nil, nil, fmt.Errorf("create workload cgroup: %w", err))
+	}
+	if err := runCtx.Err(); err != nil {
+		return r.abortPreparing(w, group, nil, err)
 	}
 	cgroupFile, err := group.Open()
 	if err != nil {
@@ -222,43 +231,130 @@ func (r *Runtime) Run(
 	req.Linux.UseCgroupFD = true
 	req.Linux.CgroupFD = int(cgroupFile.Fd())
 
+	if err := runCtx.Err(); err != nil {
+		_ = cgroupFile.Close()
+		return r.abortPreparing(w, group, rootfs, err)
+	}
+
+	// Runner hooks and status observations enter one queue. Only this Run
+	// goroutine transitions the workload; the order in which it accepts events
+	// decides completion/cancellation races.
+	type event struct {
+		apply func() error
+		done  chan error
+	}
+	events := make(chan event)
+	post := func(apply func() error) error {
+		done := make(chan error, 1)
+		events <- event{apply: apply, done: done}
+		return <-done
+	}
 	readerCtx, stopReader := context.WithCancel(context.Background())
 	defer stopReader()
 	var readerDone chan struct{}
 	req.Hooks.OnStarted = func(pid int) error {
-		if session != nil {
-			session.Started(pid) // Release host copies of child endpoints.
-		}
-		return lc.started(pid)
+		return post(func() error {
+			if session != nil {
+				session.Started(pid)
+			}
+			return lc.started(pid)
+		})
 	}
 	if session != nil {
-		req.Hooks.OnReady = func(pid int) error {
-			if err := lc.readyConfirmed(pid); err != nil {
-				return err
+		waitReady := req.Startup.Wait
+		req.Startup.Wait = func(ctx context.Context) error {
+			err := waitReady(ctx)
+			if err != nil && ctx.Err() == nil {
+				_ = post(func() error {
+					reason := ReasonStartupFailed
+					var failure *linux.Failure
+					if errors.As(err, &failure) && failure.Stage == "protocol" {
+						reason = ReasonProtocolError
+						lc.protocolErr, lc.protocolDetail = true, failure.Reason
+					}
+					lc.mu.Lock()
+					lc.observations = append(lc.observations, observation{at: time.Now(), reason: reason, detail: err.Error()})
+					lc.beginStopLocked(reason)
+					lc.mu.Unlock()
+					return nil
+				})
 			}
-			readerDone = make(chan struct{})
-			go lc.readStatus(readerCtx, session, readerDone)
+			return err
+		}
+		req.Hooks.OnReady = func(pid int) error {
+			return post(func() error {
+				if err := lc.readyConfirmed(pid); err != nil {
+					return err
+				}
+				readerDone = make(chan struct{})
+				go lc.readStatus(readerCtx, session, readerDone, post, cancelRun)
+				return nil
+			})
+		}
+	}
+	req.Hooks.OnTerminating = func(why runner.TerminationReason) error {
+		var stop bool
+		_ = post(func() error {
+			stop = lc.beginTermination(why)
+			return nil
+		})
+		if !stop {
 			return nil
 		}
+		// Keep the event loop available to consume status during the grace
+		// period. Runner waits for this hook before reaping its child.
+		return lc.stopLauncher()
 	}
-	req.Hooks.OnTerminating = lc.terminating
-
-	runCtx, cancelRun := context.WithDeadline(ctx, deadline)
-	defer cancelRun()
-	result, runErr := r.execute(runCtx, req)
-
-	if session != nil {
-		session.Started(0)
-		if readerDone != nil {
-			// The launcher has exited, so the status pipe reaches EOF promptly.
-			select {
-			case <-readerDone:
-			case <-time.After(r.sandbox.StartupTimeout):
-				stopReader()
-				<-readerDone
+	type execution struct {
+		result runner.Result
+		err    error
+	}
+	executed := make(chan execution, 1)
+	go func() {
+		result, err := r.execute(runCtx, req)
+		executed <- execution{result, err}
+	}()
+	var result runner.Result
+	var runErr error
+	var readerTimer *time.Timer
+	var readerTimeout <-chan time.Time
+	for executed != nil || readerDone != nil {
+		select {
+		case e := <-events:
+			e.done <- e.apply()
+		case e := <-executed:
+			result, runErr = e.result, e.err
+			executed = nil
+			if session != nil {
+				session.Started(0)
 			}
+			if readerDone != nil {
+				readerTimer = time.NewTimer(r.sandbox.StartupTimeout)
+				readerTimeout = readerTimer.C
+			}
+		case <-readerDone:
+			readerDone = nil
+		case <-readerTimeout:
+			stopReader()
+			readerTimeout = nil
 		}
-	} else if runErr == nil || isWaitDelay(runErr) {
+	}
+	if readerTimer != nil {
+		readerTimer.Stop()
+	}
+
+	// Runner checks its context again before starting a child. A stop in
+	// that window still belongs to PREPARING and has no process to signal.
+	if w.State() == workload.StatePreparing && (result.TimedOut || result.Canceled) {
+		_ = cgroupFile.Close()
+		cause := context.Canceled
+		if result.TimedOut {
+			cause = context.DeadlineExceeded
+		}
+		return r.abortPreparing(w, group, rootfs, errors.Join(cause, runErr))
+	}
+
+	if session == nil && (runErr == nil || isWaitDelay(runErr)) {
 		lc.mu.Lock()
 		stopped := lc.stopReason != ""
 		lc.mu.Unlock()
@@ -289,12 +385,28 @@ func (r *Runtime) Run(
 		lc.mu.Unlock()
 	}
 
+	if session != nil && !lc.completed && lc.stopReason == "" {
+		reason := ReasonLauncherLost
+		if !lc.ready {
+			reason = ReasonStartupFailed
+		}
+		lc.mu.Lock()
+		lc.beginStopLocked(reason)
+		lc.mu.Unlock()
+	}
+	if lc.stopReason != "" && !lc.emptied {
+		// The Runner has reaped its child. Use pinned cgroup members instead
+		// of a possibly reused launcher PID to finish stopping descendants.
+		_ = lc.stopProcesses(func() { r.signalGroup(group, syscall.SIGTERM) })
+	}
+
 	var errs []error
 	if err := cgroupFile.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("close workload cgroup: %w", err))
 	}
 
-	if lc.descendantsKilled && lc.guestExited {
+	result.DescendantsKilled = lc.descendantsKilled()
+	if result.DescendantsKilled {
 		r.record(audit.EventDescendantsKilled, w.ID(), 0, "")
 	}
 
@@ -306,24 +418,32 @@ func (r *Runtime) Run(
 		r.record(audit.EventCleanupStarted, w.ID(), 0, "")
 	}
 	var final *cgroupv2.MemoryEvents
-	cleanupErr := r.cleanupGroup(group, !lc.emptied, func() {
+	cleanupErr := r.cleanupGroup(group, !lc.emptied && !lc.completed, func() {
 		if events, err := group.MemoryEvents(); err == nil {
 			final = &events
 		}
+		lc.finalAncestors = lc.ancestorEvents()
 	}, rootfs)
 
 	o := lc.classify(runErr, result.ExitCode, final)
-	if o.err != nil {
-		errs = append(errs, fmt.Errorf("runner execution failed: %w", o.err))
-	}
-	if closeErr := errors.Join(errs...); closeErr != nil && o.state == workload.StateFinished {
-		o.state, o.reason = workload.StateFailed, ReasonCleanupFailed
-	}
+	result.CleanupFailed = errors.Join(errs...) != nil || cleanupErr != nil
 	if cleanupErr != nil {
 		errs = append(errs, cleanupErr)
+		result.ResourcesRetained = retainedResources(cleanupErr)
+	}
+	if result.CleanupFailed {
 		r.record(audit.EventCleanupFailed, w.ID(), 0, "resource_cleanup")
-		o.detail = joinDetail(o.reason, o.detail)
-		o.state, o.reason = workload.StateFailed, ReasonCleanupFailed
+		o.state = workload.StateFailed
+		if o.reason == "" {
+			o.reason = ReasonCleanupFailed
+		}
+		o.detail = joinDetail(o.detail, "cleanup_failed=true")
+		if result.ResourcesRetained {
+			o.detail = joinDetail(o.detail, "resources_retained=true")
+		}
+	}
+	if o.err != nil {
+		errs = append(errs, fmt.Errorf("runner execution failed: %w", o.err))
 	}
 	if session != nil && o.state == workload.StateFailed && o.reason != ReasonCleanupFailed {
 		r.record(audit.EventSandboxFailed, w.ID(), 0, sandboxFailureStage(o.err, o.reason))
@@ -331,7 +451,6 @@ func (r *Runtime) Run(
 
 	lc.mu.Lock()
 	result.GuestExited = lc.guestExited
-	result.DescendantsKilled = lc.descendantsKilled && lc.guestExited
 	if lc.guestExited {
 		result.ExitCode = lc.exitCode
 	} else {
@@ -356,12 +475,18 @@ func (r *Runtime) Run(
 	return result, errors.Join(errs...)
 }
 
-// abortPreparing handles failures before any process started: release
-// whatever was created, then fail with prepare_failed.
+// abortPreparing releases resources allocated before a child started and
+// preserves cancellation or deadline expiry as the failure reason.
 func (r *Runtime) abortPreparing(w *workload.Workload, group cgroupGroup, rootfs *rootfsAllocation, cause error) (runner.Result, error) {
 	errs := []error{cause}
 	reason := ReasonPrepareFailed
+	if errors.Is(cause, context.Canceled) {
+		reason = ReasonCanceled
+	} else if errors.Is(cause, context.DeadlineExceeded) {
+		reason = ReasonTimeout
+	}
 	detail := ""
+	cleanupFailed, resourcesRetained := false, false
 	if err := w.Transition(workload.StateCleaning); err != nil {
 		errs = append(errs, fmt.Errorf("transition workload to cleaning: %w", err))
 		return runner.Result{ExitCode: -1, Reason: reason}, errors.Join(errs...)
@@ -371,7 +496,11 @@ func (r *Runtime) abortPreparing(w *workload.Workload, group cgroupGroup, rootfs
 		if err := r.cleanupGroup(group, true, nil, rootfs); err != nil {
 			errs = append(errs, err)
 			r.record(audit.EventCleanupFailed, w.ID(), 0, "resource_cleanup")
-			detail, reason = reason, ReasonCleanupFailed
+			cleanupFailed, resourcesRetained = true, retainedResources(err)
+			detail = "cleanup_failed=true"
+			if resourcesRetained {
+				detail = joinDetail(detail, "resources_retained=true")
+			}
 		}
 	}
 	if err := w.TransitionWithReason(workload.StateFailed, reason); err != nil {
@@ -379,7 +508,7 @@ func (r *Runtime) abortPreparing(w *workload.Workload, group cgroupGroup, rootfs
 	} else {
 		r.recordEvent(audit.Event{Type: audit.EventWorkloadFailed, WorkloadID: w.ID(), Reason: reason, Detail: detail})
 	}
-	return runner.Result{ExitCode: -1, Reason: reason, Detail: detail}, errors.Join(errs...)
+	return runner.Result{ExitCode: -1, Reason: reason, Detail: detail, CleanupFailed: cleanupFailed, ResourcesRetained: resourcesRetained, TimedOut: reason == ReasonTimeout, Canceled: reason == ReasonCanceled}, errors.Join(errs...)
 }
 
 func New(config Config) (*Runtime, error) {
@@ -477,6 +606,19 @@ func cgroupName(workloadID string) string {
 	)
 }
 
+type cleanupError struct {
+	err               error
+	resourcesRetained bool
+}
+
+func (e *cleanupError) Error() string { return e.err.Error() }
+func (e *cleanupError) Unwrap() error { return e.err }
+
+func retainedResources(err error) bool {
+	var cleanup *cleanupError
+	return errors.As(err, &cleanup) && cleanup.resourcesRetained
+}
+
 func (r *Runtime) cleanupGroup(
 	group cgroupGroup,
 	killFirst bool,
@@ -490,6 +632,7 @@ func (r *Runtime) cleanupGroup(
 	defer cancel()
 
 	var errs []error
+	retained := false
 
 	if killFirst {
 		if err := group.Kill(); err != nil {
@@ -500,7 +643,7 @@ func (r *Runtime) cleanupGroup(
 	if err := group.WaitEmpty(cleanupCtx); err != nil {
 		errs = append(errs, fmt.Errorf("wait for workload cgroup to become empty: %w", err))
 		// Retain allocations and cgroup when live processes cannot be ruled out.
-		return errors.Join(errs...)
+		return &cleanupError{err: errors.Join(errs...), resourcesRetained: true}
 	}
 	if onEmpty != nil {
 		onEmpty() // Counters are final once the cgroup is empty.
@@ -508,16 +651,21 @@ func (r *Runtime) cleanupGroup(
 	for _, allocation := range allocations {
 		if allocation != nil {
 			if err := allocation.remove(cleanupCtx); err != nil {
+				retained = true
 				errs = append(errs, fmt.Errorf("remove rootfs %s: %w", allocation.path, err))
 			}
 		}
 	}
 
 	if err := group.Remove(); err != nil {
+		retained = true
 		errs = append(errs, fmt.Errorf("remove workload cgroup: %w", err))
 	}
 
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return &cleanupError{err: err, resourcesRetained: retained}
+	}
+	return nil
 }
 
 // signalGroup sends sig to every process in group without racing PID reuse:

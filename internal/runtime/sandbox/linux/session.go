@@ -2,6 +2,7 @@ package linux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -149,9 +150,12 @@ func (s *Session) Next(ctx context.Context) (Message, error) {
 }
 
 func (s *Session) readContext(ctx context.Context) (Message, error) {
-	stop := context.AfterFunc(ctx, func() { s.read.Close() })
+	// stop does not join a running callback. Session.Close may clear s.read
+	// after this method returns, so keep the file itself in the callback.
+	r := s.read
+	stop := context.AfterFunc(ctx, func() { r.Close() })
 	defer stop()
-	m, err := ReadMessage(s.read)
+	m, err := ReadMessage(r)
 	if ctx.Err() != nil {
 		return m, ctx.Err()
 	}
@@ -161,13 +165,19 @@ func (s *Session) readContext(ctx context.Context) (Message, error) {
 func (s *Session) WaitReady(ctx context.Context) error {
 	m, err := s.readContext(ctx)
 	if err != nil {
-		return &Failure{Stage: "protocol", Reason: "missing or malformed READY"}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return &Failure{Stage: "init", Reason: "launcher exited before READY"}
+		}
+		return &Failure{Stage: "protocol", Reason: "cannot read READY: " + err.Error()}
 	}
 	if m.Type == "ERROR" {
 		return messageError(m)
 	}
 	if m.Type != "READY" {
-		return &Failure{Stage: "protocol", Reason: "expected READY"}
+		return &Failure{Stage: "protocol", Reason: "expected READY, received " + m.Type}
 	}
 	return nil
 }

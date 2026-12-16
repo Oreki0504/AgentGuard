@@ -940,3 +940,49 @@ func TestMemoryEventsReadsGroupFile(t *testing.T) {
 		t.Fatal("group without memory limit must have no baseline")
 	}
 }
+
+func TestAncestorMemoryEventsUsesLocalCounters(t *testing.T) {
+	mount := t.TempDir()
+	ancestor := filepath.Join(mount, "parent")
+	root := filepath.Join(ancestor, "delegated")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for path, oom := range map[string]int{ancestor: 3, root: 0} {
+		data := fmt.Sprintf("oom %d\noom_kill 0\n", oom)
+		if err := os.WriteFile(filepath.Join(path, "memory.events.local"), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Hierarchical counters include unrelated sibling workloads.
+		if err := os.WriteFile(filepath.Join(path, "memory.events"), []byte("oom 99\noom_kill 99\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := readAncestorMemoryEvents(root, mount)
+	if err != nil || len(got) != 2 || got[root].OOM != 0 || got[ancestor].OOM != 3 {
+		t.Fatalf("events=%+v err=%v", got, err)
+	}
+	if err := os.Remove(filepath.Join(ancestor, "memory.events.local")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readAncestorMemoryEvents(root, mount); err == nil || got != nil {
+		t.Fatalf("missing ancestor must invalidate snapshot: %+v %v", got, err)
+	}
+}
+
+func TestAncestorMemoryEventsRejectsIncompleteCounters(t *testing.T) {
+	mount := t.TempDir()
+	root := filepath.Join(mount, "delegated")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "memory.events.local"), []byte("oom 0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readAncestorMemoryEvents(root, mount); err == nil || got != nil {
+		t.Fatalf("incomplete counters must invalidate snapshot: %+v %v", got, err)
+	}
+	if _, err := readAncestorMemoryEvents(t.TempDir(), mount); err == nil {
+		t.Fatal("accepted ancestor outside cgroup mount")
+	}
+}

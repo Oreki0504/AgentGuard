@@ -5,17 +5,19 @@ import "time"
 type EventType string
 
 const (
-	EventWorkloadPreparing   EventType = "workload_preparing"
-	EventWorkloadStarted     EventType = "workload_started"
-	EventWorkloadTerminating EventType = "workload_terminating"
-	EventCleanupStarted      EventType = "workload_cleanup_started"
-	EventWorkloadFinished    EventType = "workload_finished"
-	EventWorkloadFailed      EventType = "workload_failed"
-	EventSandboxFailed       EventType = "sandbox_failed"
-	EventCleanupFailed       EventType = "workload_cleanup_failed"
-	EventWorkloadRejected    EventType = "workload_rejected"
-	EventWorkloadDraining    EventType = "workload_draining"
-	EventDescendantsKilled   EventType = "descendants_killed"
+	EventWorkloadValidating EventType = "workload_validating"
+	EventWorkloadPreparing  EventType = "workload_preparing"
+	EventWorkloadStarting   EventType = "workload_starting"
+	EventWorkloadStarted    EventType = "workload_started"
+	EventWorkloadStopping   EventType = "workload_stopping"
+	EventCleanupStarted     EventType = "workload_cleanup_started"
+	EventWorkloadFinished   EventType = "workload_finished"
+	EventWorkloadFailed     EventType = "workload_failed"
+	EventSandboxFailed      EventType = "sandbox_failed"
+	EventCleanupFailed      EventType = "workload_cleanup_failed"
+	EventWorkloadRejected   EventType = "workload_rejected"
+	EventWorkloadDraining   EventType = "workload_draining"
+	EventDescendantsKilled  EventType = "descendants_killed"
 )
 
 type Event struct {

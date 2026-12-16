@@ -81,19 +81,30 @@ func (e *RejectedError) Error() string {
 
 func (e *RejectedError) Unwrap() error { return e.Err }
 
+// ResolveMaxTimeout applies the same Task deadline ceiling to sandboxed
+// workloads and direct CLI runs.
+func ResolveMaxTimeout(limit time.Duration) (time.Duration, error) {
+	if limit == 0 {
+		return MaxTimeoutCeiling, nil
+	}
+	if limit < 0 || limit > MaxTimeoutCeiling {
+		return 0, fmt.Errorf("max_timeout %s must be positive and at most %s", limit, MaxTimeoutCeiling)
+	}
+	return limit, nil
+}
+
 // resolveBaseline fills defaults from capacity and rejects configured values
 // the host cannot honor. It never silently lowers a configured value.
 func resolveBaseline(cfg Baseline, c hostcheck.Capacity) (Baseline, error) {
 	b := cfg
-	if b.MaxTimeout < 0 || b.MaxMemoryBytes < 0 || b.HostReserveBytes < 0 || b.MaxTasks < 0 || b.MaxCPUMilliCores < 0 {
+	if b.MaxMemoryBytes < 0 || b.HostReserveBytes < 0 || b.MaxTasks < 0 || b.MaxCPUMilliCores < 0 {
 		return Baseline{}, errors.New("baseline limits must not be negative")
 	}
 
-	if b.MaxTimeout == 0 {
-		b.MaxTimeout = MaxTimeoutCeiling
-	}
-	if b.MaxTimeout > MaxTimeoutCeiling {
-		return Baseline{}, fmt.Errorf("max_timeout %s exceeds the %s Task limit", b.MaxTimeout, MaxTimeoutCeiling)
+	var err error
+	b.MaxTimeout, err = ResolveMaxTimeout(b.MaxTimeout)
+	if err != nil {
+		return Baseline{}, err
 	}
 
 	if b.HostReserveBytes == 0 {

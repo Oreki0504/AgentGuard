@@ -30,6 +30,8 @@ func newFakeHost(t *testing.T) *fakeHost {
 	h.write("/proc/sys/kernel/pid_max", "4194304\n")
 	h.write("/proc/sys/kernel/threads-max", "60000\n")
 	h.write("/proc/loadavg", "0.10 0.20 0.30 2/400 12345\n")
+	h.write("/proc/self/limits", "Max processes             unlimited            unlimited            processes\n")
+	h.write("/proc/self/status", "Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000\n")
 	h.write("/proc/self/cgroup", "0::/user.slice/user-1000.slice/run-1.scope\n")
 	h.write("/sys/fs/cgroup/cpuset.cpus.effective", "0-7\n")
 	h.mkdir("/sys/fs/cgroup/user.slice/user-1000.slice/run-1.scope")

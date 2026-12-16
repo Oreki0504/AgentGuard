@@ -52,7 +52,6 @@ func TestTransition(t *testing.T) {
 		{StatePreparing, StateCleaning},
 		{StateStarting, StateRunning},
 		{StateStarting, StateStopping},
-		{StateStarting, StateCleaning},
 		{StateRunning, StateDraining},
 		{StateRunning, StateStopping},
 		{StateRunning, StateCleaning},
@@ -67,6 +66,7 @@ func TestTransition(t *testing.T) {
 		{StateCreated, StateRunning},
 		{StatePreparing, StateFailed}, // must clean partial resources first
 		{StatePreparing, StateRunning},
+		{StateStarting, StateCleaning}, // a started process must pass through STOPPING
 		{StateRunning, StateFinished},
 		{StateDraining, StateRunning},
 		{StateStopping, StateRunning}, // termination is irreversible

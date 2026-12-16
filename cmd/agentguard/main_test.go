@@ -33,6 +33,19 @@ func TestReportResult(t *testing.T) {
 		{"guest-failure", runner.Result{ExitCode: 42, Stderr: "guest error\n"}, nil, 42, "", "guest error\n"},
 		{"timeout", runner.Result{TimedOut: true, Duration: time.Second}, nil, 124, "", "agentguard: command timed out after 1s\n"},
 		{"canceled", runner.Result{Canceled: true}, nil, 130, "", "agentguard: canceled\n"},
+		{"preparation-timeout", runner.Result{TimedOut: true, Duration: time.Second}, context.DeadlineExceeded, 124, "", "agentguard: context deadline exceeded\nagentguard: command timed out after 1s\n"},
+		{"preparation-canceled", runner.Result{Canceled: true}, context.Canceled, 130, "", "agentguard: context canceled\nagentguard: canceled\n"},
+		{"timeout-cleanup-failed", runner.Result{TimedOut: true, CleanupFailed: true}, errors.New("cleanup failed"), 1, "", "agentguard: cleanup failed\n"},
+		{"oom", runner.Result{ExitCode: -1, Reason: agruntime.ReasonOOMKilled, Detail: "oom_scope=workload"},
+			errors.New("workload was killed by the OOM killer"), 1, "", "agentguard: workload was killed by the OOM killer\nagentguard: run failed: oom_killed oom_scope=workload\n"},
+		{"supervisor", runner.Result{Reason: agruntime.ReasonSupervisorError, Detail: "stage=init"},
+			errors.New("init failed"), 1, "", "agentguard: init failed\nagentguard: run failed: supervisor_error stage=init\n"},
+		{"protocol", runner.Result{Reason: agruntime.ReasonProtocolError, Detail: "unexpected READY"},
+			errors.New("invalid status"), 1, "", "agentguard: invalid status\nagentguard: run failed: protocol_error unexpected READY\n"},
+		{"launcher-lost", runner.Result{Reason: agruntime.ReasonLauncherLost},
+			errors.New("missing EXIT"), 1, "", "agentguard: missing EXIT\nagentguard: run failed: launcher_lost\n"},
+		{"cleanup-with-cause", runner.Result{Reason: agruntime.ReasonCanceled, Canceled: true, CleanupFailed: true, Detail: "cleanup_failed=true"},
+			errors.New("cleanup failed"), 1, "", "agentguard: cleanup failed\nagentguard: run failed: canceled cleanup_failed=true\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var out, errout bytes.Buffer
@@ -101,7 +114,9 @@ type cliHarness struct {
 }
 
 func newHarness(t *testing.T, host *fakeHost) *cliHarness {
-	h := &cliHarness{host: host, rt: &fakeRuntime{}, environ: map[string]string{"HOME": t.TempDir()}}
+	h := &cliHarness{host: host, rt: &fakeRuntime{}, environ: map[string]string{
+		"HOME": t.TempDir(), "AGENTGUARD_CGROUP_ROOT": "/sys/fs/cgroup/test",
+	}}
 	h.deps = deps{
 		stdout: &h.out, stderr: &h.err,
 		getenv:            func(k string) string { return h.environ[k] },
@@ -172,6 +187,23 @@ func TestRunSandboxesByDefault(t *testing.T) {
 	}
 }
 
+func TestRunRequiresDelegationOnlyForSandbox(t *testing.T) {
+	h := newHarness(t, hostWithMemory(8))
+	delete(h.environ, "AGENTGUARD_CGROUP_ROOT")
+	code := run([]string{"run", "--", "/bin/true"}, h.deps)
+	msg := h.err.String()
+	if code != exitUsage || h.runtimes != 0 || !strings.Contains(msg, "AGENTGUARD_CGROUP_ROOT") ||
+		!strings.Contains(msg, "--cgroup-root") || strings.Contains(msg, "settings from") {
+		t.Fatalf("code=%d runtimes=%d stderr=%q", code, h.runtimes, msg)
+	}
+	if code := run([]string{"run", "--unsafe-direct", "--", "/bin/true"}, h.deps); code != 0 || h.direct != 1 {
+		t.Fatalf("direct run: code=%d stderr=%q", code, h.err.String())
+	}
+	if code := run([]string{"run", "--cgroup-root", "/sys/fs/cgroup/test", "--", "/bin/true"}, h.deps); code != 0 || h.runtimes != 1 {
+		t.Fatalf("explicit root: code=%d stderr=%q", code, h.err.String())
+	}
+}
+
 func TestRunFlagsAndModes(t *testing.T) {
 	h := newHarness(t, hostWithMemory(8))
 	if code := run([]string{"run", "--sandbox=false", "--", "/bin/true"}, h.deps); code != exitUsage {
@@ -193,6 +225,59 @@ func TestRunFlagsAndModes(t *testing.T) {
 	code = run([]string{"run", "--unsafe-direct", "--", "/bin/true"}, h.deps)
 	if code != 143 || h.direct != 1 || h.runtimes != 0 || !strings.Contains(h.err.String(), "WARNING") || h.directReq.Timeout != 2*time.Minute {
 		t.Fatalf("code=%d direct=%d stderr=%q req=%+v", code, h.direct, h.err.String(), h.directReq)
+	}
+}
+
+func TestRunRejectsInvalidCPU(t *testing.T) {
+	for _, value := range []string{"NaN", "+Inf", "-Inf", "1e30", "0.0004", "0", "-1"} {
+		h := newHarness(t, hostWithMemory(8))
+		code := run([]string{"run", "--cpu", value, "--", "/bin/true"}, h.deps)
+		if code != exitUsage || h.runtimes != 0 || !strings.Contains(h.err.String(), "cpu") {
+			t.Errorf("--cpu %s: code=%d runtimes=%d stderr=%q", value, code, h.runtimes, h.err.String())
+		}
+	}
+	for _, body := range []string{`{"defaults":{"cpu":1e30}}`, `{"limits":{"max_cpu":0.0004}}`} {
+		h := newHarness(t, hostWithMemory(8))
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code := run([]string{"run", "--config", path, "--", "/bin/true"}, h.deps)
+		if code != exitUsage || h.runtimes != 0 || !strings.Contains(h.err.String(), "cpu") {
+			t.Errorf("%s: code=%d runtimes=%d stderr=%q", body, code, h.runtimes, h.err.String())
+		}
+	}
+}
+
+func TestUnsafeDirectTimeoutLimits(t *testing.T) {
+	for _, tc := range []struct {
+		limit, requested string
+		want             time.Duration // zero means rejection
+	}{
+		{"20m", "15m", 0},
+		{"20m", "1m", 0},
+		{"0s", "10m1s", 0},
+		{"10m", "10m", 10 * time.Minute},
+		{"30s", "31s", 0},
+		{"30s", "", 30 * time.Second},
+	} {
+		h := newHarness(t, hostWithMemory(8))
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(`{"limits":{"max_timeout":"`+tc.limit+`"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"run", "--unsafe-direct", "--config", path}
+		if tc.requested != "" {
+			args = append(args, "--timeout", tc.requested)
+		}
+		code := run(append(args, "--", "/bin/true"), h.deps)
+		if tc.want == 0 {
+			if code != exitUsage || h.direct != 0 || !strings.Contains(h.err.String(), "timeout") {
+				t.Errorf("limit=%s request=%s: code=%d direct=%d stderr=%q", tc.limit, tc.requested, code, h.direct, h.err.String())
+			}
+		} else if code != 0 || h.direct != 1 || h.directReq.Timeout != tc.want {
+			t.Errorf("limit=%s request=%s: code=%d timeout=%s stderr=%q", tc.limit, tc.requested, code, h.directReq.Timeout, h.err.String())
+		}
 	}
 }
 

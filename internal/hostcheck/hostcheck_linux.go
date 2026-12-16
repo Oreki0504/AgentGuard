@@ -366,7 +366,8 @@ func ProbeAvailability(env Env, cgroupRoot string) (Availability, error) {
 			a.PIDs = Limit{Value: headroom, Source: level + "/pids.max"}
 		}
 	}
-	return a, nil
+	a.PIDs, err = pidHeadroom(env, total, a.PIDs)
+	return a, err
 }
 
 func readMeminfo(env Env) (map[string]int64, error) {

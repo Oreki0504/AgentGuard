@@ -274,6 +274,16 @@ limits, CPU quota and affinity, and PID limits, not just `/proc/meminfo` and
 `agentguard version` and `agentguard doctor` always work. Run
 `agentguard doctor` to see what AgentGuard measured and why.
 
+For sandbox runs, set `AGENTGUARD_CGROUP_ROOT` or pass `--cgroup-root` with
+a delegated cgroup v2 directory. The read-only `doctor` command checks
+controller and swap control support and the enforce mode of both AppArmor
+profiles. It warns when it cannot inspect a profile. The runtime still
+verifies confinement and disables swap for each workload.
+
+Current PID headroom also reflects the PID allocation range and the caller's
+soft process limit (`RLIMIT_NPROC`). This is an estimate. Restricted procfs
+visibility and concurrent process creation can affect it.
+
 ### Building and testing the sandbox
 
 The initial tool set targets Debian/Ubuntu Linux amd64 and provides `/bin/sh`
@@ -332,8 +342,9 @@ bin/agentguard run --timeout 30s --memory 512MiB --tasks 64 --cpu 0.5 \
   The launcher's own threads count too.
 - `--on-guest-exit=wait|terminate` overrides what happens to background
   processes after the command exits (see `lifecycle` below).
-- `--unsafe-direct` runs the command on the host without isolation or resource
-  limits, for development only. A failed sandbox never falls back to it.
+- `--unsafe-direct` runs the command on the host without isolation or cgroup
+  limits, for development only. The configured timeout and its 10-minute
+  ceiling still apply. A failed sandbox never falls back to this mode.
 - Neither mode implicitly inherits host environment variables.
 - Exit codes: the command's own code; 128+N if it was killed by signal N; 124
   on timeout; 130 if canceled; 69 if the host is below the minimum; 1 for
@@ -408,8 +419,8 @@ is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
 | `on_guest_exit` | `wait` | `wait`: keep the run alive until every background process it started has exited, but never past the run's timeout. `terminate`: stop leftover background processes as soon as the main command exits. Override per run with `--on-guest-exit`. |
 | `termination_grace` | `1s` | When a run is stopped (timeout, cancel, or `terminate`), processes get SIGTERM, then SIGKILL after this long. Range `100ms`-`10s`. |
 
-The timeout is measured from the start of the run. Waiting for background
-processes never extends it.
+The timeout is measured from Workload creation, including preparation and
+startup. Waiting for background processes never extends it.
 
 ### Rules
 
@@ -417,13 +428,16 @@ processes never extends it.
   including cgroup limits, CPU quota and CPU affinity. A limit that is too
   high is an error. AgentGuard never silently lowers it.
 - Each default must be within its limit.
+- CPU values are rounded to the nearest millicore. Positive values that
+  round to zero or overflow the integer range are rejected.
 - Missing keys use the default. Unknown keys and negative values are errors.
 - Limits cannot be disabled, and the minimum host requirements (4 GB memory,
   1 vCPU) cannot be lowered.
 - Limits can only be changed in this file, not with command-line flags.
 - The config file must be owned by you (or root), must not be writable by
   others, must not be a symbolic link, and must not be inside a directory
-  that runs can write to.
+  that runs can write to. Writable mounts must also leave the default
+  configuration path protected when the file does not yet exist.
 
 Run `agentguard doctor` to see the effective value and source of every limit.
 

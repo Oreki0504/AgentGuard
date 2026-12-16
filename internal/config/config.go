@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -74,6 +75,43 @@ func ParseSize(text string) (int64, error) {
 	return value << shift, nil
 }
 
+// CPU is a core count validated before conversion to integer millicores.
+type CPU float64
+
+// ParseCPU accepts a positive CPU request from a flag or config file.
+func ParseCPU(text string) (CPU, error) {
+	cores, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(cores) || math.IsInf(cores, 0) || cores <= 0 {
+		return 0, fmt.Errorf("cpu must be a finite positive number, got %q", text)
+	}
+	milli := math.Round(cores * 1000)
+	// The exclusive upper bound is exactly representable on both 32- and
+	// 64-bit hosts. A positive value must never round to the default (0).
+	if milli < 1 || milli >= float64(math.MaxInt)+1 {
+		return 0, fmt.Errorf("cpu %q is out of range for integer millicores", text)
+	}
+	return CPU(cores), nil
+}
+
+func (c *CPU) UnmarshalJSON(data []byte) error {
+	// Only a literal zero denotes the default. ParseFloat can also return
+	// zero for a nonzero number whose exponent is too small to represent.
+	text := string(data)
+	mantissa, _, _ := strings.Cut(strings.ToLower(text), "e")
+	if strings.Trim(mantissa, "-0.") == "" {
+		*c = 0
+		return nil
+	}
+	v, err := ParseCPU(text)
+	if err != nil {
+		return err
+	}
+	*c = v
+	return nil
+}
+
+func (c CPU) MilliCores() int { return int(math.Round(float64(c) * 1000)) }
+
 // File mirrors the JSON configuration. Zero values mean "use the default".
 type File struct {
 	Limits struct {
@@ -81,13 +119,13 @@ type File struct {
 		MaxMemory   Size     `json:"max_memory"`
 		HostReserve Size     `json:"host_reserve"`
 		MaxTasks    int      `json:"max_tasks"`
-		MaxCPU      float64  `json:"max_cpu"`
+		MaxCPU      CPU      `json:"max_cpu"`
 	} `json:"limits"`
 	Defaults struct {
 		Timeout Duration `json:"timeout"`
 		Memory  Size     `json:"memory"`
 		Tasks   int      `json:"tasks"`
-		CPU     float64  `json:"cpu"`
+		CPU     CPU      `json:"cpu"`
 	} `json:"defaults"`
 	Admission struct {
 		MinFreeMemory Size `json:"min_free_memory"`
@@ -103,6 +141,9 @@ type Loaded struct {
 	File File
 	// Path is the file that was read, or "" when built-in defaults apply.
 	Path string
+	// CandidatePath also includes a missing optional file. Writable mounts
+	// must not let a guest create the configuration for the next run.
+	CandidatePath string
 }
 
 // Source describes where settings came from, for messages and doctor.
@@ -145,7 +186,7 @@ func Load(explicit string, getenv func(string) string) (Loaded, error) {
 	}
 	data, err := readTrusted(path)
 	if errors.Is(err, os.ErrNotExist) && !required {
-		return Loaded{}, nil
+		return Loaded{CandidatePath: path}, nil
 	}
 	if err != nil {
 		return Loaded{}, fmt.Errorf("config %s: %w", path, err)
@@ -154,7 +195,7 @@ func Load(explicit string, getenv func(string) string) (Loaded, error) {
 	if err != nil {
 		return Loaded{}, fmt.Errorf("config %s: %w", path, err)
 	}
-	return Loaded{File: file, Path: path}, nil
+	return Loaded{File: file, Path: path, CandidatePath: path}, nil
 }
 
 // readTrusted refuses files that someone other than the owner (or root)
@@ -199,11 +240,8 @@ func Parse(data []byte) (File, error) {
 	if err := d.Decode(new(any)); err != io.EOF {
 		return File{}, errors.New("unexpected data after the JSON object")
 	}
-	switch {
-	case f.Limits.MaxTasks < 0, f.Defaults.Tasks < 0:
+	if f.Limits.MaxTasks < 0 || f.Defaults.Tasks < 0 {
 		return File{}, errors.New("tasks must not be negative")
-	case f.Limits.MaxCPU < 0, f.Defaults.CPU < 0:
-		return File{}, errors.New("cpu must not be negative")
 	}
 	switch f.Lifecycle.OnGuestExit {
 	case "", "wait", "terminate":
@@ -213,14 +251,44 @@ func Parse(data []byte) (File, error) {
 	return f, nil
 }
 
-// Within reports whether path is dir or below it, comparing resolved paths.
+// Within reports whether an absolute configuration path could be changed
+// through an existing writable directory. Include the directories holding
+// symlinks as well as their targets, and fail closed on resolution errors.
 func Within(path, dir string) bool {
-	resolve := func(p string) string {
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			return r
-		}
-		return filepath.Clean(p)
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil || !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return true
 	}
-	p, d := resolve(path), resolve(dir)
-	return p == d || strings.HasPrefix(p, d+string(filepath.Separator))
+	parent := "/"
+	links := 0
+	for parent != root {
+		if path == "" {
+			return false
+		}
+		name, rest, _ := strings.Cut(path, "/")
+		path = rest
+		if name == "" {
+			continue
+		}
+		next := filepath.Join(parent, name)
+		info, err := os.Lstat(next)
+		if err != nil {
+			// A missing suffix cannot contain the existing mount source.
+			return !errors.Is(err, os.ErrNotExist)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			parent = next
+			continue
+		}
+		links++
+		target, err := os.Readlink(next)
+		if err != nil || links > 40 { // Linux pathname lookup limit
+			return true
+		}
+		if filepath.IsAbs(target) {
+			parent = "/"
+		}
+		path = target + "/" + path
+	}
+	return true
 }

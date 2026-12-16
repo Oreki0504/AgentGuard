@@ -42,6 +42,31 @@ func checkLauncherProfile(readFile func(string) ([]byte, error)) error {
 	return nil
 }
 
+// Check each inherited slot before wrapping it or opening replacement files.
+// A hole may already have been reused by Go for a close-on-exec descriptor.
+func inheritedFDs(first, last int) bool {
+	for fd := first; fd <= last; fd++ {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+		if errno != 0 || flags&syscall.FD_CLOEXEC != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Both launcher processes call os.Exit immediately after Launch returns.
+// Keep the subscription until process exit so a late TERM cannot turn a
+// successful EXIT frame into a failed Wait while deferred closes run.
+func launcherSignals(isInit bool) <-chan os.Signal {
+	signals := make(chan os.Signal, 16)
+	watched := []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT}
+	if isInit {
+		watched = append(watched, syscall.SIGCHLD)
+	}
+	signal.Notify(signals, watched...)
+	return signals
+}
+
 // Launch is the only executable entry point. The namespace init has an
 // independent status pipe; it never inherits the outer Runtime status FD.
 func Launch(args []string) int {
@@ -59,12 +84,28 @@ func Launch(args []string) int {
 	if err := prctl(1 /* PR_SET_PDEATHSIG */, uintptr(syscall.SIGKILL)); err != nil {
 		return 125
 	}
+	if !inheritedFDs(3, 4) {
+		return 125
+	}
 	configFile := os.NewFile(3, "config")
 	status := os.NewFile(4, "status")
 	defer status.Close()
 	defer configFile.Close()
 	if err := checkLauncherProfile(os.ReadFile); err != nil {
 		return reportFailure(status, "privilege", err.Error())
+	}
+	var c Config
+	if err := readFrame(configFile, &c, MaxConfigSize); err != nil {
+		return reportFailure(status, "config", "invalid configuration frame")
+	}
+	if err := c.Validate(); err != nil {
+		return reportFailure(status, "config", "invalid launch configuration")
+	}
+	sourceCount := len(c.Files) + len(c.Mounts)
+	bootstrapFD := 5 + sourceCount
+	lifeline := bootstrapFD + 1
+	if !inheritedFDs(5, lifeline) {
+		return reportFailure(status, "config", "missing inherited launch descriptor")
 	}
 	// Go preserves inherited non-CLOEXEC descriptors unless told otherwise.
 	// Mark every non-stdio descriptor before either re-exec or guest exec;
@@ -79,27 +120,15 @@ func Launch(args []string) int {
 			syscall.CloseOnExec(fd)
 		}
 	}
-	syscall.CloseOnExec(3)
-	syscall.CloseOnExec(4)
-	var c Config
-	if err := readFrame(configFile, &c, MaxConfigSize); err != nil {
-		return reportFailure(status, "config", "invalid configuration frame")
-	}
-	if err := c.Validate(); err != nil {
-		return reportFailure(status, "config", "invalid launch configuration")
-	}
-	sources := make([]*os.File, len(c.Files)+len(c.Mounts))
+	sources := make([]*os.File, sourceCount)
 	for i := range sources {
 		sources[i] = os.NewFile(uintptr(5+i), "source")
-		syscall.CloseOnExec(5 + i)
 		defer sources[i].Close()
 	}
-	bootstrap := os.NewFile(uintptr(5+len(sources)), "bootstrap")
+	bootstrap := os.NewFile(uintptr(bootstrapFD), "bootstrap")
 	defer bootstrap.Close()
 	// The lifeline's only writer is the parent. EOF means the parent exited
 	// before PDEATHSIG was armed, so nothing would stop this process later.
-	lifeline := 6 + len(sources)
-	syscall.CloseOnExec(lifeline)
 	if err := checkLifeline(lifeline); err != nil {
 		return reportFailure(status, "namespace", "parent exited during launcher startup")
 	}
@@ -154,9 +183,7 @@ func Launch(args []string) int {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = append(append([]*os.File{configFile, childWrite}, sources...), bootstrap, lifeRead)
 	cmd.SysProcAttr = namespaceAttributes()
-	signals := make(chan os.Signal, 8)
-	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
-	defer signal.Stop(signals)
+	signals := launcherSignals(false)
 	if err := cmd.Start(); err != nil {
 		return reportFailure(status, "namespace", "cannot start namespace init")
 	}

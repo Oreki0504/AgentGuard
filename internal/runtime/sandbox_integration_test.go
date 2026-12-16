@@ -122,7 +122,7 @@ func TestSandboxExecutionIntegration(t *testing.T) {
 	if err != nil || w.State() != workload.StateFinished || result.ExitCode != 42 || result.Stdout != "actual-arg:value:unset:/workspace\n" {
 		t.Fatalf("result=%+v state=%s err=%v", result, w.State(), err)
 	}
-	want := []audit.EventType{audit.EventWorkloadPreparing, audit.EventWorkloadStarted, audit.EventCleanupStarted, audit.EventWorkloadFinished}
+	want := []audit.EventType{audit.EventWorkloadValidating, audit.EventWorkloadPreparing, audit.EventWorkloadStarting, audit.EventWorkloadStarted, audit.EventCleanupStarted, audit.EventWorkloadFinished}
 	if fmt.Sprint(eventTypes(events)) != fmt.Sprint(want) {
 		t.Fatalf("unexpected lifecycle: %v", eventTypes(events))
 	}
@@ -138,7 +138,7 @@ func TestSandboxConfinementIntegration(t *testing.T) {
 		result.Stdout != "go-child-confined\ngo-guest-confined\n" || result.Stderr != "" {
 		t.Fatalf("result=%+v state=%s err=%v", result, w.State(), err)
 	}
-	want := []audit.EventType{audit.EventWorkloadPreparing, audit.EventWorkloadStarted, audit.EventCleanupStarted, audit.EventWorkloadFinished}
+	want := []audit.EventType{audit.EventWorkloadValidating, audit.EventWorkloadPreparing, audit.EventWorkloadStarting, audit.EventWorkloadStarted, audit.EventCleanupStarted, audit.EventWorkloadFinished}
 	if fmt.Sprint(eventTypes(events)) != fmt.Sprint(want) {
 		t.Fatalf("unexpected lifecycle: %v", eventTypes(events))
 	}
@@ -163,7 +163,9 @@ func TestSandboxBootstrapSourceFDIntegration(t *testing.T) {
 	result, w, events, err := runSandboxIntegration(t, cfg, sandboxSpec("/bin/sh", "-c", "exit 0"), func(req *runner.Request) {
 		// Only the test driver substitutes this source FD. Launcher must bind
 		// the supplied handle to the fixed installed Bootstrap before UserNS.
-		req.ExtraFiles[len(req.ExtraFiles)-1] = wrong
+		// The final descriptor is the parent lifeline, after Bootstrap.
+		c := inspectLaunchConfig(t, req.ExtraFiles[0])
+		req.ExtraFiles[2+len(c.Files)+len(c.Mounts)] = wrong
 	})
 	requireSandboxStartupFailure(t, w, events, err, "config", "bootstrap source identity mismatch")
 	if result.Stdout != "" || result.Stderr != "" {
@@ -315,12 +317,17 @@ func TestSandboxReaperIntegration(t *testing.T) {
 			spec := sandboxSpec("/bin/attack", "-test.run=^TestSandboxGuest$", "--", mode)
 			spec.Env = []string{"AGENTGUARD_TEST_GUEST=1"}
 			start := time.Now()
-			result, w, _, err := runSandboxIntegration(t, cfg, spec)
+			result, w, events, err := runSandboxIntegration(t, cfg, spec)
 			if err != nil || w.State() != workload.StateFinished || result.ExitCode != 0 {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
-			if mode == "orphan" && (!strings.Contains(result.Stdout, "orphan-reaped") || time.Since(start) < 100*time.Millisecond) {
-				t.Fatal("init exited before its orphan")
+			if mode == "orphan" {
+				if !strings.Contains(result.Stdout, "orphan-reaped") || time.Since(start) < 100*time.Millisecond {
+					t.Fatal("init exited before its orphan")
+				}
+				if !hasEvent(events, audit.EventWorkloadDraining, "") || hasEvent(events, audit.EventWorkloadStopping, "") {
+					t.Fatalf("orphan did not drain naturally: %+v", events)
+				}
 			}
 		})
 	}
@@ -610,9 +617,13 @@ func TestSandboxGuest(t *testing.T) {
 	case "forever-child":
 		fmt.Println("forever-started")
 		time.Sleep(60 * time.Second)
-	case "background-ignore-term":
+	case "background-ignore-term", "running-with-background":
 		if err := child("ignore-term-child").Start(); err != nil {
 			fail("background fork: %v", err)
+		}
+		if mode == "running-with-background" {
+			// Stay in RUNNING until the deadline. Only the child ignores TERM.
+			time.Sleep(60 * time.Second)
 		}
 		time.Sleep(200 * time.Millisecond) // let the child install its handler
 	case "ignore-term-child":
@@ -816,7 +827,7 @@ func TestSandboxDrainIntegration(t *testing.T) {
 				if !strings.Contains(r.Stdout, "background-done") || r.DescendantsKilled || !r.GuestExited || r.ExitCode != 0 {
 					t.Fatalf("background work was not drained: %+v", r)
 				}
-				if !hasEvent(events, audit.EventWorkloadDraining, "") || hasEvent(events, audit.EventWorkloadTerminating, "") {
+				if !hasEvent(events, audit.EventWorkloadDraining, "") || hasEvent(events, audit.EventWorkloadStopping, "") {
 					t.Fatalf("events = %+v", events)
 				}
 			}},
@@ -826,27 +837,45 @@ func TestSandboxDrainIntegration(t *testing.T) {
 				if elapsed < 1500*time.Millisecond || elapsed > 4*time.Second {
 					t.Fatalf("elapsed %v is not bounded by the original deadline", elapsed)
 				}
-				if !r.TimedOut || !r.GuestExited || r.ExitCode != 0 || !r.DescendantsKilled {
+				if !r.TimedOut || !r.GuestExited || r.ExitCode != 0 || r.DescendantsKilled {
 					t.Fatalf("result = %+v", r)
 				}
-				if !hasEvent(events, audit.EventDescendantsKilled, "") {
+				if hasEvent(events, audit.EventDescendantsKilled, "") {
 					t.Fatalf("events = %+v", events)
 				}
 			}},
 		{"drain-ignore-term", "background-ignore-term", "", 1500 * time.Millisecond, workload.StateFailed, ReasonDrainTimeout,
 			func(t *testing.T, r runner.Result, _ []audit.Event, elapsed time.Duration) {
 				// SIGTERM is ignored, so SIGKILL follows after the 1s grace period.
-				if !strings.Contains(r.Stdout, "ignoring-term") || elapsed < 2400*time.Millisecond || elapsed > 6*time.Second {
+				if !strings.Contains(r.Stdout, "ignoring-term") || !r.DescendantsKilled || elapsed < 2400*time.Millisecond || elapsed > 6*time.Second {
 					t.Fatalf("elapsed=%v result=%+v", elapsed, r)
+				}
+			}},
+		{"guest-exits-during-grace", "running-with-background", "", 1500 * time.Millisecond, workload.StateFailed, ReasonTimeout,
+			func(t *testing.T, r runner.Result, events []audit.Event, _ time.Duration) {
+				if !strings.Contains(r.Stdout, "ignoring-term") || !r.TimedOut || !r.GuestExited || !r.DescendantsKilled {
+					t.Fatalf("result = %+v", r)
+				}
+				if !hasEvent(events, audit.EventDescendantsKilled, "") || hasEvent(events, audit.EventWorkloadDraining, "") {
+					t.Fatalf("events = %+v", events)
 				}
 			}},
 		{"terminate-mode", "background-forever", workload.OnGuestExitTerminate, 5 * time.Second, workload.StateFinished, ReasonGuestExited,
 			func(t *testing.T, r runner.Result, events []audit.Event, elapsed time.Duration) {
-				if elapsed > 3*time.Second || !r.DescendantsKilled || r.ExitCode != 0 {
+				if elapsed > 3*time.Second || r.DescendantsKilled || r.ExitCode != 0 {
 					t.Fatalf("elapsed=%v result=%+v", elapsed, r)
 				}
 				if hasEvent(events, audit.EventWorkloadDraining, "") {
 					t.Fatalf("terminate policy must not drain: %+v", events)
+				}
+			}},
+		{"terminate-mode-ignore-term", "background-ignore-term", workload.OnGuestExitTerminate, 5 * time.Second, workload.StateFinished, ReasonGuestExited,
+			func(t *testing.T, r runner.Result, events []audit.Event, elapsed time.Duration) {
+				if !strings.Contains(r.Stdout, "ignoring-term") || !r.DescendantsKilled || r.ExitCode != 0 || elapsed < time.Second || elapsed > 4*time.Second {
+					t.Fatalf("elapsed=%v result=%+v", elapsed, r)
+				}
+				if !hasEvent(events, audit.EventDescendantsKilled, "") || hasEvent(events, audit.EventWorkloadDraining, "") {
+					t.Fatalf("events = %+v", events)
 				}
 			}},
 	}
@@ -950,10 +979,21 @@ func TestSandboxHostDeathIntegration(t *testing.T) {
 	if err := helper.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		_ = helper.Process.Kill()
+		_ = helper.Wait()
+	}()
 	var cgroupPath, rootfs string
 	buf := make([]byte, 4096)
 	var seen string
 	deadline := time.Now().Add(10 * time.Second)
+	pipe, ok := stdout.(*os.File)
+	if !ok {
+		t.Fatal("helper stdout is not a pollable pipe")
+	}
+	if err := pipe.SetReadDeadline(deadline); err != nil {
+		t.Fatalf("bound helper startup: %v", err)
+	}
 	for cgroupPath == "" && time.Now().Before(deadline) {
 		n, err := stdout.Read(buf)
 		seen += string(buf[:n])

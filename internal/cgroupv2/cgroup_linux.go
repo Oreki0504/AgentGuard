@@ -18,7 +18,8 @@ type Group struct {
 	path string
 	// memoryBaseline is memory.events at creation, before any process was
 	// placed in the group. It is nil when no memory limit is configured.
-	memoryBaseline *MemoryEvents
+	memoryBaseline   *MemoryEvents
+	ancestorBaseline map[string]MemoryEvents
 }
 
 // MemoryEvents holds the cgroup v2 memory.events counters.
@@ -115,10 +116,13 @@ func Create(
 		if err != nil {
 			return nil, fmt.Errorf("read memory events baseline: %w", err)
 		}
-		if baseline.OOM != 0 || baseline.OOMKill != 0 || baseline.OOMGroupKill != 0 {
+		if baseline != (MemoryEvents{}) {
 			return nil, fmt.Errorf("cgroup %q is not fresh: memory events %+v", path, baseline)
 		}
 		group.memoryBaseline = &baseline
+		// Ancestor counters are attribution evidence, not workload controls.
+		// If unavailable, preserve an unknown scope instead of guessing.
+		group.ancestorBaseline, _ = group.AncestorMemoryEvents()
 	}
 
 	success = true
@@ -133,6 +137,52 @@ func (g *Group) MemoryEvents() (MemoryEvents, error) {
 		return MemoryEvents{}, fmt.Errorf("read memory.events: %w", err)
 	}
 	return parseMemoryEvents(string(data))
+}
+
+// AncestorMemoryEvents reads the counters from the delegated root through
+// the visible cgroup hierarchy, using memory.events.local so sibling OOMs
+// do not look like ancestor limits. The hierarchy root has no memory controller
+// counters; missing files at any other level make the snapshot incomplete.
+func (g *Group) AncestorMemoryEvents() (map[string]MemoryEvents, error) {
+	return readAncestorMemoryEvents(filepath.Dir(g.path), "/sys/fs/cgroup")
+}
+
+func readAncestorMemoryEvents(root, mount string) (map[string]MemoryEvents, error) {
+	root, mount = filepath.Clean(root), filepath.Clean(mount)
+	if root != mount && !strings.HasPrefix(root, mount+string(filepath.Separator)) {
+		return nil, fmt.Errorf("cgroup ancestor %q is outside %q", root, mount)
+	}
+	events := make(map[string]MemoryEvents)
+	for level := root; ; level = filepath.Dir(level) {
+		data, err := os.ReadFile(filepath.Join(level, "memory.events.local"))
+		if err != nil {
+			if level == mount && os.IsNotExist(err) {
+				return events, nil
+			}
+			return nil, fmt.Errorf("read ancestor memory.events.local at %q: %w", level, err)
+		}
+		event, err := parseMemoryEvents(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("parse ancestor memory.events.local at %q: %w", level, err)
+		}
+		events[level] = event
+		if level == mount {
+			return events, nil
+		}
+	}
+}
+
+// AncestorMemoryBaseline is the visible ancestor snapshot from creation.
+// A nil map means that a complete baseline could not be read.
+func (g *Group) AncestorMemoryBaseline() map[string]MemoryEvents {
+	if g.ancestorBaseline == nil {
+		return nil
+	}
+	out := make(map[string]MemoryEvents, len(g.ancestorBaseline))
+	for path, events := range g.ancestorBaseline {
+		out[path] = events
+	}
+	return out
 }
 
 // MemoryBaseline returns memory.events captured at creation, or false when

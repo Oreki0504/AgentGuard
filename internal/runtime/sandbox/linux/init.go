@@ -3,7 +3,6 @@ package linux
 import (
 	"errors"
 	"os"
-	"os/signal"
 	"runtime"
 	"syscall"
 	"time"
@@ -75,9 +74,7 @@ func runInit(c Config, sources []*os.File, bootstrap, status *os.File) int {
 	if err := dropMountAuthority(); err != nil {
 		return reportFailure(status, "privilege", "cannot remove mount authority")
 	}
-	signals := make(chan os.Signal, 16)
-	signal.Notify(signals, syscall.SIGCHLD, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
-	defer signal.Stop(signals)
+	signals := launcherSignals(true)
 	process, err := os.StartProcess(bootstrapEntry, []string{bootstrapEntry}, &os.ProcAttr{
 		Dir: "/", Env: []string{},
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr, contract},
@@ -142,6 +139,12 @@ func (p drainPolicy) signalAll(sig syscall.Signal) error {
 // process's children are reparented to PID1 before it becomes a zombie, and
 // that zombie stays PID1's child until reaped.
 func reapGuest(pid int, status *os.File, signals <-chan os.Signal, policy drainPolicy) int {
+	return reapGuestWithSignal(pid, status, signals, policy, policy.signalAll)
+}
+
+// reapGuestWithSignal also permits subreaper tests to signal only their own
+// child process group without requiring a PID namespace.
+func reapGuestWithSignal(pid int, status *os.File, signals <-chan os.Signal, policy drainPolicy, signalAll func(syscall.Signal) error) int {
 	mainExited := false
 	announced := false
 	descendantsKilled := false
@@ -189,17 +192,17 @@ func reapGuest(pid int, status *os.File, signals <-chan os.Signal, policy drainP
 				return 125
 			}
 			if policy.terminate {
-				if err := policy.signalAll(syscall.SIGTERM); err != nil {
+				if err := signalAll(syscall.SIGTERM); err != nil {
 					return reportFailure(status, "init", "cannot stop descendants")
 				}
-				descendantsKilled = true
 				killAt = policy.now().Add(policy.grace)
 			}
 		}
 		if policy.terminate && announced && !killSent && !policy.now().Before(killAt) {
-			if err := policy.signalAll(syscall.SIGKILL); err != nil {
+			if err := signalAll(syscall.SIGKILL); err != nil {
 				return reportFailure(status, "init", "cannot kill descendants")
 			}
+			descendantsKilled = true
 			killSent = true
 		}
 		select {
