@@ -16,6 +16,20 @@ const cpuPeriodMicros int64 = 100_000
 
 type Group struct {
 	path string
+	// memoryBaseline is memory.events at creation, before any process was
+	// placed in the group. It is nil when no memory limit is configured.
+	memoryBaseline   *MemoryEvents
+	ancestorBaseline map[string]MemoryEvents
+}
+
+// MemoryEvents holds the cgroup v2 memory.events counters.
+type MemoryEvents struct {
+	Low          uint64
+	High         uint64
+	Max          uint64
+	OOM          uint64 // usage hit memory.max; not proof that anything was killed
+	OOMKill      uint64 // processes killed by the OOM killer
+	OOMGroupKill uint64 // whole-group OOM kills (memory.oom.group=1)
 }
 
 func Create(
@@ -59,12 +73,21 @@ func Create(
 		); err != nil {
 			return nil, fmt.Errorf("disable workload swap: %w", err)
 		}
+
+		// Kill the whole workload on OOM rather than one arbitrary member,
+		// which could be the launcher or init instead of the guest.
+		if err := writeControl(
+			filepath.Join(path, "memory.oom.group"),
+			"1",
+		); err != nil {
+			return nil, fmt.Errorf("enable group OOM kill: %w", err)
+		}
 	}
 
-	if resources.MaxProcesses > 0 {
+	if resources.MaxTasks > 0 {
 		if err := writeControl(
 			filepath.Join(path, "pids.max"),
-			strconv.Itoa(resources.MaxProcesses),
+			strconv.Itoa(resources.MaxTasks),
 		); err != nil {
 			return nil, fmt.Errorf("set process limit: %w", err)
 		}
@@ -84,11 +107,126 @@ func Create(
 		}
 	}
 
+	group := &Group{path: path}
+
+	if resources.MemoryBytes > 0 {
+		// A freshly created group has zero counters. Anything else means
+		// the group is not new, and later OOM attribution would be wrong.
+		baseline, err := group.MemoryEvents()
+		if err != nil {
+			return nil, fmt.Errorf("read memory events baseline: %w", err)
+		}
+		if baseline != (MemoryEvents{}) {
+			return nil, fmt.Errorf("cgroup %q is not fresh: memory events %+v", path, baseline)
+		}
+		group.memoryBaseline = &baseline
+		// Ancestor counters are attribution evidence, not workload controls.
+		// If unavailable, preserve an unknown scope instead of guessing.
+		group.ancestorBaseline, _ = group.AncestorMemoryEvents()
+	}
+
 	success = true
 
-	return &Group{
-		path: path,
-	}, nil
+	return group, nil
+}
+
+// MemoryEvents reads the group's current memory.events counters.
+func (g *Group) MemoryEvents() (MemoryEvents, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, "memory.events"))
+	if err != nil {
+		return MemoryEvents{}, fmt.Errorf("read memory.events: %w", err)
+	}
+	return parseMemoryEvents(string(data))
+}
+
+// AncestorMemoryEvents reads the counters from the delegated root through
+// the visible cgroup hierarchy, using memory.events.local so sibling OOMs
+// do not look like ancestor limits. The hierarchy root has no memory controller
+// counters; missing files at any other level make the snapshot incomplete.
+func (g *Group) AncestorMemoryEvents() (map[string]MemoryEvents, error) {
+	return readAncestorMemoryEvents(filepath.Dir(g.path), "/sys/fs/cgroup")
+}
+
+func readAncestorMemoryEvents(root, mount string) (map[string]MemoryEvents, error) {
+	root, mount = filepath.Clean(root), filepath.Clean(mount)
+	if root != mount && !strings.HasPrefix(root, mount+string(filepath.Separator)) {
+		return nil, fmt.Errorf("cgroup ancestor %q is outside %q", root, mount)
+	}
+	events := make(map[string]MemoryEvents)
+	for level := root; ; level = filepath.Dir(level) {
+		data, err := os.ReadFile(filepath.Join(level, "memory.events.local"))
+		if err != nil {
+			if level == mount && os.IsNotExist(err) {
+				return events, nil
+			}
+			return nil, fmt.Errorf("read ancestor memory.events.local at %q: %w", level, err)
+		}
+		event, err := parseMemoryEvents(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("parse ancestor memory.events.local at %q: %w", level, err)
+		}
+		events[level] = event
+		if level == mount {
+			return events, nil
+		}
+	}
+}
+
+// AncestorMemoryBaseline is the visible ancestor snapshot from creation.
+// A nil map means that a complete baseline could not be read.
+func (g *Group) AncestorMemoryBaseline() map[string]MemoryEvents {
+	if g.ancestorBaseline == nil {
+		return nil
+	}
+	out := make(map[string]MemoryEvents, len(g.ancestorBaseline))
+	for path, events := range g.ancestorBaseline {
+		out[path] = events
+	}
+	return out
+}
+
+// MemoryBaseline returns memory.events captured at creation, or false when
+// the group has no memory limit.
+func (g *Group) MemoryBaseline() (MemoryEvents, bool) {
+	if g.memoryBaseline == nil {
+		return MemoryEvents{}, false
+	}
+	return *g.memoryBaseline, true
+}
+
+func parseMemoryEvents(data string) (MemoryEvents, error) {
+	var ev MemoryEvents
+	fields := map[string]*uint64{
+		"low": &ev.Low, "high": &ev.High, "max": &ev.Max,
+		"oom": &ev.OOM, "oom_kill": &ev.OOMKill, "oom_group_kill": &ev.OOMGroupKill,
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(data, "\n") {
+		parts := strings.Fields(line)
+		if len(parts) == 0 {
+			continue
+		}
+		if len(parts) != 2 {
+			return MemoryEvents{}, fmt.Errorf("invalid memory.events line %q", line)
+		}
+		target, known := fields[parts[0]]
+		if !known {
+			continue // e.g. sock_throttled on newer kernels
+		}
+		value, err := strconv.ParseUint(parts[1], 10, 64)
+		if err != nil {
+			return MemoryEvents{}, fmt.Errorf("invalid memory.events %s value %q", parts[0], parts[1])
+		}
+		*target = value
+		seen[parts[0]] = true
+	}
+	// oom_group_kill exists only on newer kernels; the others are required.
+	for _, required := range []string{"oom", "oom_kill"} {
+		if !seen[required] {
+			return MemoryEvents{}, fmt.Errorf("memory.events has no %s field", required)
+		}
+	}
+	return ev, nil
 }
 
 func (g *Group) Open() (*os.File, error) {
@@ -165,6 +303,29 @@ func (g *Group) Kill() error {
 	}
 
 	return nil
+}
+
+// Populated reports whether any live process remains in the group. Zombies
+// do not count.
+func (g *Group) Populated() (bool, error) {
+	return readPopulated(filepath.Join(g.path, "cgroup.events"))
+}
+
+// Procs returns the PIDs currently in the group.
+func (g *Group) Procs() ([]int, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, "cgroup.procs"))
+	if err != nil {
+		return nil, fmt.Errorf("read cgroup.procs: %w", err)
+	}
+	var pids []int
+	for _, field := range strings.Fields(string(data)) {
+		pid, err := strconv.Atoi(field)
+		if err != nil || pid <= 0 {
+			return nil, fmt.Errorf("invalid cgroup.procs entry %q", field)
+		}
+		pids = append(pids, pid)
+	}
+	return pids, nil
 }
 
 func (g *Group) WaitEmpty(ctx context.Context) error {

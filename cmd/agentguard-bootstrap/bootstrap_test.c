@@ -193,6 +193,10 @@ static void denied_syscalls(void)
     assert(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
     assert(syscall(SYS_getpriority, 0, 0) == -1 && errno == EPERM);
     assert(syscall(SYS_socket, AF_INET, SOCK_STREAM, 0) == -1 && errno == EPERM);
+    /* Invalid arguments avoid creating a ring even if the policy regresses. */
+    assert(syscall(SYS_io_uring_setup, 0, NULL) == -1 && errno == EPERM);
+    assert(syscall(SYS_io_uring_enter, -1, 0, 0, 0, NULL, 0) == -1 && errno == EPERM);
+    assert(syscall(SYS_io_uring_register, -1, 0, NULL, 0) == -1 && errno == EPERM);
     assert(syscall(SYS_unshare, CLONE_NEWUSER) == -1 && errno == EPERM);
     assert(syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EPERM);
     assert(syscall(SYS_clone3, NULL, 0) == -1 && errno == ENOSYS);

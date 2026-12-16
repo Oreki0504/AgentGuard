@@ -10,24 +10,44 @@ import (
 
 const MaxMessageSize = 4096
 
+// Status message types, in the order PID1 may send them:
+// READY, then optionally GUEST_EXITED (only while descendants are still
+// alive), then exactly one EXIT or ERROR.
+const (
+	MessageReady       = "READY"
+	MessageGuestExited = "GUEST_EXITED"
+	MessageExit        = "EXIT"
+	MessageError       = "ERROR"
+)
+
 type Message struct {
 	Version  int    `json:"version"`
 	Type     string `json:"type"`
 	Stage    string `json:"stage,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	ExitCode *int   `json:"exit_code,omitempty"`
+	// DescendantsKilled reports that PID1 stopped leftover descendants
+	// (terminate policy). Only valid on EXIT.
+	DescendantsKilled bool `json:"descendants_killed,omitempty"`
 }
 
 func (m Message) Validate() error {
 	if m.Version != Version {
 		return fmt.Errorf("unsupported status version")
 	}
+	if m.DescendantsKilled && m.Type != MessageExit {
+		return fmt.Errorf("descendants_killed is only valid on EXIT")
+	}
 	switch m.Type {
-	case "READY":
+	case MessageReady:
 		if m.Stage != "" || m.Reason != "" || m.ExitCode != nil {
 			return fmt.Errorf("invalid READY")
 		}
-	case "ERROR":
+	case MessageGuestExited:
+		if m.ExitCode == nil || *m.ExitCode < 0 || *m.ExitCode > 255 || m.Stage != "" || m.Reason != "" {
+			return fmt.Errorf("invalid GUEST_EXITED")
+		}
+	case MessageError:
 		switch m.Stage {
 		case "config", "namespace", "rootfs", "privilege", "exec", "protocol", "init":
 		default:
@@ -36,7 +56,7 @@ func (m Message) Validate() error {
 		if m.Reason == "" || len(m.Reason) > 512 || m.ExitCode != nil {
 			return fmt.Errorf("invalid ERROR")
 		}
-	case "EXIT":
+	case MessageExit:
 		if m.ExitCode == nil || *m.ExitCode < 0 || *m.ExitCode > 255 || m.Stage != "" || m.Reason != "" {
 			return fmt.Errorf("invalid EXIT")
 		}

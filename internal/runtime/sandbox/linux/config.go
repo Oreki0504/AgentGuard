@@ -10,11 +10,16 @@ import (
 )
 
 const (
-	// Version 2 requires the Bootstrap source FD and kernel-confirmed Guest READY.
-	Version               = 2
+	// Version 3 adds the guest-exit lifecycle policy, GUEST_EXITED and
+	// EXIT.descendants_killed. Version 2 required the Bootstrap source FD and
+	// kernel-confirmed Guest READY.
+	Version               = 3
 	DefaultStartupTimeout = 5 * time.Second
 	MaxStartupTimeout     = 30 * time.Second
 	MaxConfigSize         = 64 * 1024
+
+	MinTerminationGrace = 100 * time.Millisecond
+	MaxTerminationGrace = 10 * time.Second
 )
 
 // BindMount and File are operator-authorized host exposures, never request
@@ -41,6 +46,11 @@ type Config struct {
 	StartupTimeout time.Duration
 	Mounts         []BindMount
 	Files          []File
+	// OnGuestExit is "wait" (drain descendants) or "terminate".
+	OnGuestExit string
+	// TerminationGrace is the SIGTERM-to-SIGKILL delay PID1 uses under the
+	// terminate policy.
+	TerminationGrace time.Duration
 }
 
 func cleanAbsolute(p string) bool {
@@ -88,6 +98,12 @@ func (c Config) validateBase() error {
 	}
 	if c.StartupTimeout <= 0 || c.StartupTimeout > MaxStartupTimeout {
 		return fmt.Errorf("startup timeout must be positive and at most %s", MaxStartupTimeout)
+	}
+	if c.OnGuestExit != "wait" && c.OnGuestExit != "terminate" {
+		return fmt.Errorf("on_guest_exit must be wait or terminate")
+	}
+	if c.TerminationGrace < MinTerminationGrace || c.TerminationGrace > MaxTerminationGrace {
+		return fmt.Errorf("termination grace must be between %s and %s", MinTerminationGrace, MaxTerminationGrace)
 	}
 	if len(c.Mounts) > 32 || len(c.Files) == 0 || len(c.Files) > 32 {
 		return fmt.Errorf("invalid number of filesystem exposures")

@@ -1,11 +1,32 @@
 package linux
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 )
+
+func TestSessionCloseAfterCanceledNextAtEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// EOF lets Next return before the cancellation callback finishes.
+	// Under -race, closing the session must not race with that callback.
+	for range 100 {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		s := Session{read: r}
+		_, err = s.Next(ctx)
+		s.Close()
+		if err != context.Canceled {
+			t.Fatalf("Next at EOF with canceled context returned %v, want context.Canceled", err)
+		}
+	}
+}
 
 func TestSessionOwnsBootstrapAndChildDescriptors(t *testing.T) {
 	for _, mode := range []string{"started", "not-started", "invalid-config", "source-failure"} {
@@ -35,11 +56,22 @@ func TestSessionOwnsBootstrapAndChildDescriptors(t *testing.T) {
 				}
 				defer session.Close()
 				files := session.ExtraFiles()
-				if len(files) != 3+len(c.Files)+len(c.Mounts) || files[len(files)-1] != bootstrap {
+				if len(files) != 4+len(c.Files)+len(c.Mounts) || files[len(files)-2] != bootstrap {
 					t.Fatal("Bootstrap FD contract changed or duplicated")
 				}
-				for _, file := range files[:len(files)-1] {
-					fds = append(fds, file.Fd())
+				for i, file := range files {
+					if i != len(files)-2 {
+						fds = append(fds, file.Fd())
+					}
+				}
+				lifeWrite := session.lifeWrite.Fd()
+				if mode == "started" {
+					defer func() {
+						session.Close()
+						if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, lifeWrite, syscall.F_GETFD, 0); errno != syscall.EBADF {
+							t.Fatal("lifeline writer survived Close")
+						}
+					}()
 				}
 				readFD := session.read.Fd()
 				if mode == "started" {

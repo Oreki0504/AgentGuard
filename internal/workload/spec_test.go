@@ -24,8 +24,8 @@ func TestSpecValidate(t *testing.T) {
 				Command: "echo",
 				Timeout: 5 * time.Second,
 				Resources: ResourceSpec{
-					MemoryBytes:  512 * 1024 * 1024,
-					MaxProcesses: 64,
+					MemoryBytes: 512 * 1024 * 1024,
+					MaxTasks:    64,
 				},
 			},
 			wantErr: false,
@@ -60,7 +60,7 @@ func TestSpecValidate(t *testing.T) {
 			spec: Spec{
 				Command: "echo",
 				Resources: ResourceSpec{
-					MaxProcesses: -1,
+					MaxTasks: -1,
 				},
 			},
 			wantErr: true,

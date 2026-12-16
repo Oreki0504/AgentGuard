@@ -84,7 +84,7 @@ absolute paths. Environment keys must be nonempty and unique, with `=` as the
 separator, matching the existing Go configuration rules. Embedded NULs cannot
 be part of a field. Empty arguments and empty environment values are allowed.
 The Go encoder enforces these bounds before starting Bootstrap. Its C wire
-version remains 1; the outer JSON launcher/status protocol is version 2.
+version remains 1; the outer JSON launcher/status protocol is version 3.
 
 Both Bootstrap and Guest must be native ELF executables on a real read-only,
 nosuid, nodev, executable mount. Each path component is opened with no symlink

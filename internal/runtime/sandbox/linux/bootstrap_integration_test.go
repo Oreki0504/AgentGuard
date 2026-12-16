@@ -105,7 +105,7 @@ func TestBootstrapConfinedExec(t *testing.T) {
 			}
 			// Do not recursively remove, or release before confirmed empty.
 			group, err := cgroupv2.Create(root, fmt.Sprintf("phase2c-%d-%s", os.Getpid(), mode),
-				workload.ResourceSpec{MemoryBytes: 256 * 1024 * 1024, MaxProcesses: 128, CPUMilliCores: 1000})
+				workload.ResourceSpec{MemoryBytes: 256 * 1024 * 1024, MaxTasks: 128, CPUMilliCores: 1000})
 			if err != nil {
 				os.Remove(rootfs)
 				t.Fatal(err)
@@ -134,7 +134,7 @@ func TestBootstrapConfinedExec(t *testing.T) {
 			}()
 			c := Config{Version: Version, WorkloadID: mode, Rootfs: rootfs, WorkingDir: "/",
 				Argv:  []string{"/bin/sh", "-c", "test \"$(/bin/sh -c 'printf child')\" = child"},
-				Files: files, StartupTimeout: 3 * time.Second}
+				Files: files, StartupTimeout: 3 * time.Second, OnGuestExit: "wait", TerminationGrace: time.Second}
 			if mode == "go" {
 				c.Argv = []string{"/bin/probe-guest", "-test.run=^TestBootstrapConfinedGuest$"}
 				c.Env = []string{"AGENTGUARD_PHASE2C_GUEST=1"}
@@ -409,7 +409,7 @@ func TestBootstrapConfinedInitHelper(t *testing.T) {
 	if err := WriteMessage(status, Message{Version: Version, Type: "READY"}); err != nil {
 		os.Exit(125)
 	}
-	os.Exit(reapGuest(pid, status, signals))
+	os.Exit(reapGuest(pid, status, signals, newDrainPolicy(c)))
 }
 
 func TestBootstrapConfinedGuest(t *testing.T) {

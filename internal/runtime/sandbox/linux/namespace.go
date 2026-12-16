@@ -1,10 +1,12 @@
 package linux
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,15 +42,70 @@ func checkLauncherProfile(readFile func(string) ([]byte, error)) error {
 	return nil
 }
 
+// Check each inherited slot before wrapping it or opening replacement files.
+// A hole may already have been reused by Go for a close-on-exec descriptor.
+func inheritedFDs(first, last int) bool {
+	for fd := first; fd <= last; fd++ {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+		if errno != 0 || flags&syscall.FD_CLOEXEC != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Both launcher processes call os.Exit immediately after Launch returns.
+// Keep the subscription until process exit so a late TERM cannot turn a
+// successful EXIT frame into a failed Wait while deferred closes run.
+func launcherSignals(isInit bool) <-chan os.Signal {
+	signals := make(chan os.Signal, 16)
+	watched := []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT}
+	if isInit {
+		watched = append(watched, syscall.SIGCHLD)
+	}
+	signal.Notify(signals, watched...)
+	return signals
+}
+
 // Launch is the only executable entry point. The namespace init has an
 // independent status pipe; it never inherits the outer Runtime status FD.
 func Launch(args []string) int {
+	// Parent-death signals follow the thread that forked the child. Keep the
+	// outer launcher on one thread for its whole life so init's PDEATHSIG
+	// fires only when this process really exits.
+	runtime.LockOSThread()
+	isInit := len(args) == 1 && args[0] == "--init"
+	// Die with the parent: the Runtime for the outer launcher, the outer
+	// launcher for init. Both arm PDEATHSIG themselves after exec because a
+	// parent-set signal does not survive: the AppArmor transition into
+	// agentguard-launcher makes the exec secure (AT_SECURE), which clears
+	// pdeath_signal, and Go's SysProcAttr.Pdeathsig kills a CLONE_NEWPID
+	// child outright because it sees getppid() == 0.
+	if err := prctl(1 /* PR_SET_PDEATHSIG */, uintptr(syscall.SIGKILL)); err != nil {
+		return 125
+	}
+	if !inheritedFDs(3, 4) {
+		return 125
+	}
 	configFile := os.NewFile(3, "config")
 	status := os.NewFile(4, "status")
 	defer status.Close()
 	defer configFile.Close()
 	if err := checkLauncherProfile(os.ReadFile); err != nil {
 		return reportFailure(status, "privilege", err.Error())
+	}
+	var c Config
+	if err := readFrame(configFile, &c, MaxConfigSize); err != nil {
+		return reportFailure(status, "config", "invalid configuration frame")
+	}
+	if err := c.Validate(); err != nil {
+		return reportFailure(status, "config", "invalid launch configuration")
+	}
+	sourceCount := len(c.Files) + len(c.Mounts)
+	bootstrapFD := 5 + sourceCount
+	lifeline := bootstrapFD + 1
+	if !inheritedFDs(5, lifeline) {
+		return reportFailure(status, "config", "missing inherited launch descriptor")
 	}
 	// Go preserves inherited non-CLOEXEC descriptors unless told otherwise.
 	// Mark every non-stdio descriptor before either re-exec or guest exec;
@@ -63,23 +120,18 @@ func Launch(args []string) int {
 			syscall.CloseOnExec(fd)
 		}
 	}
-	syscall.CloseOnExec(3)
-	syscall.CloseOnExec(4)
-	var c Config
-	if err := readFrame(configFile, &c, MaxConfigSize); err != nil {
-		return reportFailure(status, "config", "invalid configuration frame")
-	}
-	if err := c.Validate(); err != nil {
-		return reportFailure(status, "config", "invalid launch configuration")
-	}
-	sources := make([]*os.File, len(c.Files)+len(c.Mounts))
+	sources := make([]*os.File, sourceCount)
 	for i := range sources {
 		sources[i] = os.NewFile(uintptr(5+i), "source")
-		syscall.CloseOnExec(5 + i)
 		defer sources[i].Close()
 	}
-	bootstrap := os.NewFile(uintptr(5+len(sources)), "bootstrap")
+	bootstrap := os.NewFile(uintptr(bootstrapFD), "bootstrap")
 	defer bootstrap.Close()
+	// The lifeline's only writer is the parent. EOF means the parent exited
+	// before PDEATHSIG was armed, so nothing would stop this process later.
+	if err := checkLifeline(lifeline); err != nil {
+		return reportFailure(status, "namespace", "parent exited during launcher startup")
+	}
 	// Bind the supplied handle to the fixed installed source in both outer
 	// and init processes. No caller-selected image may use the Cx entry.
 	installed, err := openSource(BootstrapPath, false)
@@ -92,7 +144,7 @@ func Launch(args []string) int {
 	if providedErr != nil || installedErr != nil || !os.SameFile(providedInfo, installedInfo) {
 		return reportFailure(status, "config", "bootstrap source identity mismatch")
 	}
-	if len(args) == 1 && args[0] == "--init" {
+	if isInit {
 		if err := closeVerified(configFile); err != nil {
 			return reportFailure(status, "config", "cannot close host configuration")
 		}
@@ -120,18 +172,23 @@ func Launch(args []string) int {
 	}
 	defer childRead.Close()
 	defer childWrite.Close()
+	// lifeWrite stays open (and close-on-exec) for this process's lifetime.
+	lifeRead, lifeWrite, err := os.Pipe()
+	if err != nil {
+		return reportFailure(status, "namespace", "cannot create init lifeline")
+	}
+	defer lifeWrite.Close()
 	cmd := exec.Command(exe, "--init")
 	cmd.Env = []string{}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.ExtraFiles = append(append([]*os.File{configFile, childWrite}, sources...), bootstrap)
+	cmd.ExtraFiles = append(append([]*os.File{configFile, childWrite}, sources...), bootstrap, lifeRead)
 	cmd.SysProcAttr = namespaceAttributes()
-	signals := make(chan os.Signal, 8)
-	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
-	defer signal.Stop(signals)
+	signals := launcherSignals(false)
 	if err := cmd.Start(); err != nil {
 		return reportFailure(status, "namespace", "cannot start namespace init")
 	}
 	childWrite.Close()
+	lifeRead.Close()
 	configFile.Close()
 	bootstrap.Close()
 	for _, f := range sources {
@@ -167,8 +224,17 @@ func Launch(args []string) int {
 		_ = cmd.Wait()
 		return 125
 	}
+	// Forward GUEST_EXITED (at most once) until EXIT or ERROR.
 	result, readErr := ReadMessage(childRead)
-	if readErr != nil || (result.Type != "EXIT" && result.Type != "ERROR") {
+	if readErr == nil && result.Type == MessageGuestExited {
+		if err := WriteMessage(status, result); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return 125
+		}
+		result, readErr = ReadMessage(childRead)
+	}
+	if readErr != nil || (result.Type != MessageExit && result.Type != MessageError) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return reportFailure(status, "init", "init exited without a valid result")
@@ -185,4 +251,28 @@ func Launch(args []string) int {
 		return 125
 	}
 	return 0 // The actual command's status is carried by EXIT, never guessed.
+}
+
+// checkLifeline reports an error if every writer of the pipe at fd has
+// closed it, i.e. the outer launcher has exited.
+func checkLifeline(fd int) error {
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		return err
+	}
+	var buf [1]byte
+	for {
+		n, err := syscall.Read(fd, buf[:])
+		switch {
+		case errors.Is(err, syscall.EINTR):
+			continue
+		case errors.Is(err, syscall.EAGAIN):
+			return syscall.Close(fd) // Writer alive; PDEATHSIG covers the rest.
+		case err != nil:
+			return err
+		case n == 0:
+			return errors.New("lifeline closed")
+		default:
+			return errors.New("unexpected lifeline data")
+		}
+	}
 }

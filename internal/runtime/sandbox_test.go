@@ -41,9 +41,9 @@ func inspectLaunchConfig(t *testing.T, f *os.File) linux.Config {
 }
 
 func TestSandboxLifecycleRequiresReady(t *testing.T) {
-	for _, mode := range []string{"success", "exec-error", "early-exit", "missing-exit"} {
+	for _, mode := range []string{"success", "exec-error", "early-exit", "invalid-ready", "missing-exit"} {
 		t.Run(mode, func(t *testing.T) {
-			w, err := workload.New("sandbox-"+mode, workload.Spec{Command: "/bin/sh", Args: []string{"-c", "exit 42"}, Env: []string{"SECRET=not-for-audit"}})
+			w, err := workload.New("sandbox-"+mode, testSpec(workload.Spec{Command: "/bin/sh", Args: []string{"-c", "exit 42"}, Env: []string{"SECRET=not-for-audit"}}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -61,6 +61,9 @@ func TestSandboxLifecycleRequiresReady(t *testing.T) {
 				if mode == "exec-error" {
 					linux.WriteMessage(req.ExtraFiles[1], linux.Message{Version: linux.Version, Type: "ERROR", Stage: "exec", Reason: "failed"})
 				}
+				if mode == "invalid-ready" {
+					linux.WriteMessage(req.ExtraFiles[1], linux.Message{Version: linux.Version, Type: linux.MessageExit, ExitCode: exitCode(0)})
+				}
 				if mode == "success" || mode == "missing-exit" {
 					linux.WriteMessage(req.ExtraFiles[1], linux.Message{Version: linux.Version, Type: "READY"})
 					if mode == "success" {
@@ -71,7 +74,7 @@ func TestSandboxLifecycleRequiresReady(t *testing.T) {
 				if err := req.Hooks.OnStarted(123); err != nil {
 					return runner.Result{}, err
 				}
-				if w.State() != workload.StatePreparing {
+				if w.State() != workload.StateStarting {
 					t.Fatal("launcher start was treated as guest start")
 				}
 				if err := req.Startup.Wait(ctx); err != nil {
@@ -96,12 +99,15 @@ func TestSandboxLifecycleRequiresReady(t *testing.T) {
 			} else if err == nil || w.State() != workload.StateFailed {
 				t.Fatalf("state=%s err=%v", w.State(), err)
 			}
-			if mode == "exec-error" || mode == "early-exit" {
+			if mode == "invalid-ready" && (result.Reason != ReasonProtocolError || !hasEvent(events, audit.EventWorkloadStopping, ReasonProtocolError)) {
+				t.Fatalf("invalid startup message misclassified: result=%+v events=%+v", result, events)
+			}
+			if mode == "exec-error" || mode == "early-exit" || mode == "invalid-ready" {
 				if !w.StartedAt().IsZero() {
 					t.Fatal("setup failure emitted Started")
 				}
 			}
-			if !group.killCalled || !group.waitEmptyCalled || !group.removeCalled {
+			if !group.waitEmptyCalled || !group.removeCalled {
 				t.Fatal("incomplete cgroup cleanup")
 			}
 			if _, err := os.Stat(allocated); !os.IsNotExist(err) {
@@ -120,9 +126,14 @@ type cleanupFaultGroup struct {
 	fakeCgroupGroup
 	waitErr, killErr, removeErr error
 	onWait                      func(context.Context)
+	killCalls                   int
 }
 
-func (g *cleanupFaultGroup) Kill() error { g.killCalled = true; return g.killErr }
+func (g *cleanupFaultGroup) Kill() error {
+	g.killCalled = true
+	g.killCalls++
+	return g.killErr
+}
 func (g *cleanupFaultGroup) WaitEmpty(ctx context.Context) error {
 	g.waitEmptyCalled = true
 	if g.onWait != nil {
@@ -139,7 +150,7 @@ func TestRootfsCleanupRequiresConfirmedEmptyGroup(t *testing.T) {
 	}
 	g := &cleanupFaultGroup{waitErr: errors.New("still populated")}
 	rt := &Runtime{cleanupTimeout: time.Second}
-	if err := rt.cleanupGroup(g, true, allocation); err == nil {
+	if err := rt.cleanupGroup(g, true, nil, allocation); err == nil {
 		t.Fatal("cleanup error lost")
 	}
 	if _, err := os.Stat(allocation.path); err != nil {
@@ -157,7 +168,7 @@ func TestRootfsCleanupRequiresConfirmedEmptyGroup(t *testing.T) {
 			t.Fatal("cleanup has no deadline")
 		}
 	}
-	if err := rt.cleanupGroup(g, true, allocation); err != nil {
+	if err := rt.cleanupGroup(g, true, nil, allocation); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(allocation.path); !os.IsNotExist(err) {
@@ -211,7 +222,7 @@ func TestRootfsRejectsHostMountReferences(t *testing.T) {
 func TestRejectUntrustedLauncher(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "launcher")
 	os.WriteFile(p, []byte("#!/bin/sh\n"), 0755)
-	if _, err := New(Config{CgroupRoot: "/unused", Sandbox: &SandboxConfig{Launcher: p}}); err == nil {
+	if _, err := New(Config{CgroupRoot: "/sys/fs/cgroup/test", Host: passingHost(), Sandbox: &SandboxConfig{Launcher: p}}); err == nil || !strings.Contains(err.Error(), "root-owned") {
 		t.Fatal("untrusted launcher accepted")
 	}
 }
@@ -227,20 +238,32 @@ func TestCleanupFailureIsAuditedAndFailsWorkload(t *testing.T) {
 			switch stage {
 			case "kill":
 				g.killErr = errors.New("kill failure")
+				waits := 0
+				g.onWait = func(context.Context) {
+					waits++
+					g.waitErr = nil
+					if waits == 1 {
+						g.waitErr = context.DeadlineExceeded
+					}
+				}
 			case "wait":
 				g.waitErr = errors.New("wait failure")
 			case "remove":
 				g.removeErr = errors.New("remove failure")
 			}
 			var events []audit.Event
-			rt := &Runtime{cgroups: faultBackend{g}, cleanupTimeout: time.Second, audit: audit.SinkFunc(func(e audit.Event) { events = append(events, e) }),
+			rt := &Runtime{guard: testGuard(), cgroups: faultBackend{g}, cleanupTimeout: time.Second, audit: audit.SinkFunc(func(e audit.Event) { events = append(events, e) }),
 				execute: func(_ context.Context, req runner.Request) (runner.Result, error) {
 					if err := req.Hooks.OnStarted(1); err != nil {
 						return runner.Result{}, err
 					}
+					if stage == "kill" {
+						err := req.Hooks.OnTerminating(runner.TerminationTimeout)
+						return runner.Result{ExitCode: -1, TimedOut: true}, err
+					}
 					return runner.Result{ExitCode: 0}, nil
 				}}
-			w, _ := workload.New("cleanup-failure", workload.Spec{Command: "/bin/true"})
+			w, _ := workload.New("cleanup-failure", testSpec(workload.Spec{Command: "/bin/true"}))
 			_, err := rt.Run(context.Background(), w)
 			if err == nil || w.State() != workload.StateFailed {
 				t.Fatalf("state=%s err=%v", w.State(), err)
@@ -253,6 +276,9 @@ func TestCleanupFailureIsAuditedAndFailsWorkload(t *testing.T) {
 			}
 			if !found {
 				t.Fatal("cleanup failure not audited")
+			}
+			if stage == "kill" && (g.killCalls != 2 || !g.removeCalled) {
+				t.Fatalf("cleanup did not retry the failed stop: kills=%d removed=%t", g.killCalls, g.removeCalled)
 			}
 		})
 	}
@@ -271,7 +297,7 @@ func TestSandboxBootstrapPreparationFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt.sandbox = &SandboxConfig{Launcher: "/trusted/launcher", RootfsBase: base, StartupTimeout: time.Second, Files: files}
-			spec := workload.Spec{Command: "/bin/sh"}
+			spec := testSpec(workload.Spec{Command: "/bin/sh"})
 			if mode == "invalid-config" {
 				spec.Command = "/bin/unapproved"
 			}
