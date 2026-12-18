@@ -5,6 +5,10 @@ import "time"
 type EventType string
 
 const (
+	EventToolDecision  EventType = "tool_decision"
+	EventToolExecution EventType = "tool_execution"
+	EventToolCompleted EventType = "tool_completed"
+
 	EventWorkloadValidating EventType = "workload_validating"
 	EventWorkloadPreparing  EventType = "workload_preparing"
 	EventWorkloadStarting   EventType = "workload_starting"
@@ -23,7 +27,18 @@ const (
 type Event struct {
 	Time       time.Time `json:"time"`
 	Type       EventType `json:"type"`
-	WorkloadID string    `json:"workload_id"`
+	WorkloadID string    `json:"workload_id,omitempty"`
+
+	Gateway       string `json:"gateway,omitempty"`
+	TaskID        string `json:"task_id,omitempty"`
+	RequestID     string `json:"request_id,omitempty"`
+	SubjectID     string `json:"subject_id,omitempty"`
+	Action        string `json:"action,omitempty"`
+	Resource      string `json:"resource,omitempty"`
+	PolicyID      string `json:"policy_id,omitempty"`
+	PolicyVersion string `json:"policy_version,omitempty"`
+	Decision      string `json:"decision,omitempty"`
+	Outcome       string `json:"outcome,omitempty"`
 
 	PID    int    `json:"pid,omitempty"`
 	Reason string `json:"reason,omitempty"`

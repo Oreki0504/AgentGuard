@@ -7,7 +7,10 @@
 The project separates **security policy** from **enforcement** so that agent-controlled actions can be evaluated, constrained, isolated, and audited before they reach sensitive host capabilities.
 
 > **Status:** Early development.  
-> Current phase: **Phase 3 — Policy Engine**
+> The current implementation supports **Tool Gateway static authorization (3B)**.
+> The restricted sandbox (3A) and static Tool Gateway (3B) passed their
+> host integration tests on the Linux development machine.
+> See [`docs/TOOL_GATEWAY.md`](docs/TOOL_GATEWAY.md) for the in-process API and its limits.
 
 ---
 
@@ -30,7 +33,9 @@ AgentGuard is designed to place explicit security boundaries between those reque
 
 ## Architecture
 
-AgentGuard is organized around a **Control Plane** and an **Enforcement Plane**.
+The target architecture has a **Control Plane** and an **Enforcement Plane**.
+The current Tool Gateway uses local static authorization. The unified Policy
+Engine follows acceptance of the three Gateways.
 
 ```text
                      CONTROL PLANE
@@ -139,7 +144,7 @@ Agent Request
 Tool Gateway
      |
      v
-Policy Engine
+Static Tool Decision
      |
      v
 WorkloadSpec
@@ -163,7 +168,7 @@ The MVP will include:
 - resource limits;
 - filesystem isolation;
 - syscall restrictions;
-- explicit policy evaluation;
+- trusted local authorization;
 - structured audit events;
 - adversarial security tests.
 
@@ -197,14 +202,15 @@ Development is incremental:
 Phase 0   Design Baseline
 Phase 1   Execution Core
 Phase 2   Workload + Linux Sandbox
-Phase 3   Policy Engine             <- Current phase
-Phase 4   Tool Gateway              <- First MVP
-Phase 5   Network Gateway
-Phase 6   Model Gateway
+Phase 3   Tool Gateway MVP          <- Next up is 3C, workspace permissions
+Phase 4   Model Gateway MVP
+Phase 5   Network Gateway MVP
+Phase 6   Unified Policy Engine
 Phase 7   Unified Security Control Plane
 ```
 
-Detailed milestones and acceptance criteria are maintained in [`docs/ROADMAP.md`](docs/ROADMAP.md).
+See the [roadmap](docs/ROADMAP.md) for milestones and the
+[Tool Gateway guide](docs/TOOL_GATEWAY.md) for current behavior and tests.
 
 ---
 
@@ -242,18 +248,14 @@ The first sandbox backend will use Linux security mechanisms directly.
 
 ## Development Status
 
-Phase 3 architecture design is in progress. Details will be added once the design is ready.
+The in-process Tool Gateway matches exact commands against operator rules.
+It requires a restricted sandbox and checks the configured limits before
+accepting tasks. Per-request workspace modes and human review are pending.
 
-AgentGuard has completed Phase 2B — Namespace + Filesystem Isolation
-on the tested Linux development environment.
-
-The integrated launcher/backend passed the host integration tests,
-including namespace isolation, filesystem restrictions, cgroup
-resource controls, process supervision, and cleanup.
-
-Phase 2C connects the C Bootstrap and kernel exec observer to the existing Go
-launcher. The authorized host rollout and selected acceptance cases passed; see
-[the Bootstrap design and usage](docs/BOOTSTRAP.md).
+Phase 2 acceptance is complete on the tested Linux development host.
+On 2026-12-18 the installed Launcher and [Bootstrap](docs/BOOTSTRAP.md)
+enforced the `restricted` intent. The [Gateway integration test](docs/TOOL_GATEWAY.md#evidence-and-limits)
+verified denial and two successful executions under the fixed sandbox profile.
 
 No production-ready security guarantees are currently provided.
 
@@ -346,6 +348,10 @@ bin/agentguard run --timeout 30s --memory 512MiB --tasks 64 --cpu 0.5 \
   limits, for development only. The configured timeout and its 10-minute
   ceiling still apply. A failed sandbox never falls back to this mode.
 - Neither mode implicitly inherits host environment variables.
+- The sandbox CLI explicitly sets `Spec.Security.Isolation` to `restricted`.
+  Runtime requires the trusted Linux Launcher and Bootstrap for this intent.
+  It rejects unknown intents and never falls back to direct execution.
+  Legacy callers passing an empty intent retain the operator-selected mode.
 - Exit codes: the command's own code; 128+N if it was killed by signal N; 124
   on timeout; 130 if canceled; 69 if the host is below the minimum; 1 for
   other AgentGuard failures; 2 for usage errors.

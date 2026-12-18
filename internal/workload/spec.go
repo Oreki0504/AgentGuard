@@ -16,6 +16,7 @@ type Spec struct {
 	OnGuestExit string
 
 	Resources ResourceSpec
+	Security  SecuritySpec
 }
 
 // Lifecycle policies for what happens when the guest exits while its
@@ -55,7 +56,7 @@ func (s Spec) Validate() error {
 	default:
 		return fmt.Errorf("on_guest_exit must be %q or %q", OnGuestExitWait, OnGuestExitTerminate)
 	}
-	return nil
+	return s.Security.Validate()
 }
 
 func cloneSpec(spec Spec) Spec {

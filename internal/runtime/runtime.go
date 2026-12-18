@@ -122,6 +122,14 @@ func requestFromSpec(spec workload.Spec) runner.Request {
 	}
 }
 
+func (r *Runtime) lifecycleFor(spec workload.Spec) (Lifecycle, error) {
+	cfg := r.lifecycle
+	if spec.OnGuestExit != "" {
+		cfg.OnGuestExit = spec.OnGuestExit
+	}
+	return resolveLifecycle(cfg)
+}
+
 // Run executes w as a Task: CREATED → VALIDATING → PREPARING → STARTING →
 // RUNNING → (DRAINING) → (STOPPING) → CLEANING → FINISHED or FAILED. The
 // deadline (spec.Timeout) is measured from CREATED and is never
@@ -141,12 +149,16 @@ func (r *Runtime) Run(
 	runCtx, cancelRun := context.WithDeadline(ctx, deadline)
 	defer cancelRun()
 
-	// VALIDATING: security baseline and admission, before any resource exists.
+	// VALIDATING: security intent, baseline and admission, before any resource exists.
 	if err := w.Transition(workload.StateValidating); err != nil {
 		return runner.Result{}, err
 	}
 	r.record(audit.EventWorkloadValidating, w.ID(), 0, "")
-	if err := r.guard.admit(spec); err != nil {
+	sandbox, err := r.mapSecurity(spec.Security)
+	if err == nil {
+		err = r.guard.admit(spec)
+	}
+	if err != nil {
 		reason, detail := ReasonRejectedBaseline, "uninitialized_runtime"
 		var rejected *RejectedError
 		if errors.As(err, &rejected) {
@@ -184,35 +196,28 @@ func (r *Runtime) Run(
 		return r.abortPreparing(w, group, nil, fmt.Errorf("open workload cgroup: %w", err))
 	}
 
-	lifecycleConfig, err := resolveLifecycle(r.lifecycle)
+	lifecycleConfig, err := r.lifecycleFor(spec)
 	if err != nil {
 		_ = cgroupFile.Close()
 		return r.abortPreparing(w, group, nil, err)
 	}
-	policy := lifecycleConfig.OnGuestExit
-	if spec.OnGuestExit != "" {
-		policy = spec.OnGuestExit
-	}
-	lc := &lifecycle{r: r, w: w, group: group, sandboxed: r.sandbox != nil,
-		terminate: policy == workload.OnGuestExitTerminate, grace: lifecycleConfig.TerminationGrace}
+	lc := &lifecycle{r: r, w: w, group: group, sandboxed: sandbox != nil,
+		terminate: lifecycleConfig.OnGuestExit == workload.OnGuestExitTerminate, grace: lifecycleConfig.TerminationGrace}
 
 	var rootfs *rootfsAllocation
 	var session *linux.Session
 	req := requestFromSpec(spec)
-	if r.sandbox != nil {
-		launch := func(root string) linux.Config {
-			c := r.sandbox.launchConfig(w, root)
-			c.OnGuestExit, c.TerminationGrace = policy, lifecycleConfig.TerminationGrace
-			return c
-		}
+	if sandbox != nil {
 		// Validate request paths before allocating host filesystem resources.
-		err := launch("/validation-rootfs").Validate()
+		launch := sandbox.launchConfig(w.ID(), spec, lifecycleConfig, "/validation-rootfs")
+		err := launch.Validate()
 		if err == nil {
 			var bootstrap *os.File
 			if bootstrap, err = r.openBootstrap(); err == nil {
-				if rootfs, err = allocateRootfs(r.sandbox.RootfsBase); err == nil {
+				if rootfs, err = allocateRootfs(sandbox.RootfsBase); err == nil {
 					// Prepare owns the pinned handle, including on failure.
-					session, err = linux.Prepare(launch(rootfs.path), bootstrap)
+					launch.Rootfs = rootfs.path
+					session, err = linux.Prepare(launch, bootstrap)
 				} else {
 					bootstrap.Close()
 				}
@@ -224,8 +229,8 @@ func (r *Runtime) Run(
 			return r.abortPreparing(w, group, rootfs, err)
 		}
 		defer session.Close()
-		req = runner.Request{Command: r.sandbox.Launcher, ExtraFiles: session.ExtraFiles(),
-			Startup: &runner.Startup{Timeout: r.sandbox.StartupTimeout, Wait: session.WaitReady}}
+		req = runner.Request{Command: sandbox.Launcher, ExtraFiles: session.ExtraFiles(),
+			Startup: &runner.Startup{Timeout: sandbox.StartupTimeout, Wait: session.WaitReady}}
 		req.Linux.ParentDeathSignal = r.parentDeath
 	}
 	req.Linux.UseCgroupFD = true
@@ -329,7 +334,7 @@ func (r *Runtime) Run(
 				session.Started(0)
 			}
 			if readerDone != nil {
-				readerTimer = time.NewTimer(r.sandbox.StartupTimeout)
+				readerTimer = time.NewTimer(sandbox.StartupTimeout)
 				readerTimeout = readerTimer.C
 			}
 		case <-readerDone:

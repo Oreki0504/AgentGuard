@@ -261,7 +261,7 @@ func cmdRun(args []string, d deps) int {
 	// A configured default above its limit is an error; a built-in default
 	// is capped at the limit.
 	b := rt.Baseline()
-	var spec workload.Spec
+	spec := workload.Spec{Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted}}
 	var errs []error
 	pickErr := func(err error) {
 		if err != nil {
