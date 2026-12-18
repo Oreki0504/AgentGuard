@@ -17,6 +17,7 @@ const (
 	DefaultStartupTimeout = 5 * time.Second
 	MaxStartupTimeout     = 30 * time.Second
 	MaxConfigSize         = 64 * 1024
+	MaxWorkloadIDBytes    = 256
 
 	MinTerminationGrace = 100 * time.Millisecond
 	MaxTerminationGrace = 10 * time.Second
@@ -74,7 +75,7 @@ func (c Config) Validate() error {
 }
 
 func (c Config) validateBase() error {
-	if c.Version != Version || c.WorkloadID == "" || len(c.WorkloadID) > 256 || strings.ContainsRune(c.WorkloadID, 0) {
+	if c.Version != Version || c.WorkloadID == "" || len(c.WorkloadID) > MaxWorkloadIDBytes || strings.ContainsRune(c.WorkloadID, 0) {
 		return fmt.Errorf("invalid protocol version or workload identity")
 	}
 	if len(c.Argv) == 0 || !cleanAbsolute(c.Argv[0]) || c.Argv[0] == "/" {

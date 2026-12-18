@@ -209,7 +209,7 @@ func (r *Runtime) Run(
 	req := requestFromSpec(spec)
 	if sandbox != nil {
 		// Validate request paths before allocating host filesystem resources.
-		launch := sandbox.launchConfig(w.ID(), spec, lifecycleConfig, "/validation-rootfs")
+		launch := sandbox.launchConfig(w.ID(), spec, lifecycleConfig, validationRootfs(sandbox.RootfsBase))
 		err := launch.Validate()
 		if err == nil {
 			var bootstrap *os.File
@@ -552,6 +552,8 @@ func New(config Config) (*Runtime, error) {
 	auditSink := config.Audit
 	if auditSink == nil {
 		auditSink = audit.DiscardSink{}
+	} else if audit.IsNilSink(auditSink) {
+		return nil, fmt.Errorf("configured audit sink must not be nil")
 	}
 
 	if config.CleanupTimeout < 0 {

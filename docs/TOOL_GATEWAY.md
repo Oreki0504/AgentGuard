@@ -36,8 +36,11 @@ for the current socket restrictions and shared network namespace.
 At construction, `New` validates a snapshot of the whole policy against the
 configured Runtime. A missing sandbox, a rule exceeding the effective timeout,
 memory, task or CPU limits, or an unmapped executable rejects the entire
-configuration. This check creates no Workloads and does not probe free resources.
-Runtime checks the actual launch configuration and current capacity at execution.
+configuration. The 64 KiB launch frame limit applies after JSON escaping,
+including the generated Workload ID and the longest temporary rootfs path
+under the configured base. This check creates no Workloads and does not probe
+free resources. Runtime checks the actual launch configuration and current
+capacity at execution.
 
 1. Validate the trusted binding and snapshot the request. Require a clean
    absolute guest executable and working directory, valid bounded arguments and
@@ -107,9 +110,10 @@ result := gateway.Execute(ctx, binding, toolgateway.ToolRequest{
 })
 ```
 
-The host supplies a non-nil audit sink. A sink used by concurrent requests
-must be safe for concurrent calls. The existing sink interface has no
-durable-write acknowledgment.
+The host supplies a non-nil audit sink. The Gateway and Runtime constructors
+reject typed nil sinks, including a nil `audit.SinkFunc`. A sink shared by
+concurrent requests must be safe for concurrent calls. The existing sink
+interface has no durable-write acknowledgment.
 
 ## Audit
 

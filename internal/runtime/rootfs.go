@@ -10,6 +10,14 @@ import (
 	"strings"
 )
 
+const rootfsPrefix = "agentguard-rootfs-"
+
+// MkdirTemp appends a decimal uint32. Size the launch frame for all ten
+// digits, including the configured base with its actual JSON escaping.
+func validationRootfs(base string) string {
+	return filepath.Join(base, rootfsPrefix+"4294967295")
+}
+
 // rootfsAllocation records the exact directory created by this Runtime. The
 // host directory stays empty: all guest content lives in a private tmpfs.
 type rootfsAllocation struct {
@@ -18,7 +26,7 @@ type rootfsAllocation struct {
 }
 
 func allocateRootfs(base string) (*rootfsAllocation, error) {
-	name, err := os.MkdirTemp(base, "agentguard-rootfs-")
+	name, err := os.MkdirTemp(base, rootfsPrefix)
 	if err != nil {
 		return nil, err
 	}

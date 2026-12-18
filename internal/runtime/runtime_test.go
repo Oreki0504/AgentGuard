@@ -19,6 +19,17 @@ import (
 	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
 
+func TestNewRejectsTypedNilAuditSink(t *testing.T) {
+	cfg := Config{CgroupRoot: "/sys/fs/cgroup/test", Host: passingHost(), Audit: audit.SinkFunc(nil)}
+	if rt, err := New(cfg); rt != nil || err == nil {
+		t.Fatal("accepted a nil audit callback")
+	}
+	cfg.Audit = nil
+	if rt, err := New(cfg); err != nil || rt.audit == nil {
+		t.Fatalf("omitting the audit sink should still select the default: %v", err)
+	}
+}
+
 func TestRequestFromSpec(t *testing.T) {
 	spec := testSpec(workload.Spec{
 		Command:    "echo",

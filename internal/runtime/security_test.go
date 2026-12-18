@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,7 +55,7 @@ func TestCheckSandboxSpecsValidatesAllRulesWithoutAdmission(t *testing.T) {
 	host.availability.MemoryBytes.Value = 0
 	rt.guard = testGuardWith(host)
 	rt.sandbox = &SandboxConfig{
-		Launcher: "/trusted/launcher", StartupTimeout: time.Second,
+		Launcher: "/trusted/launcher", RootfsBase: "/tmp", StartupTimeout: time.Second,
 		Files: []linux.File{{Source: "/trusted/tool", Target: "/bin/tool"}},
 	}
 	rt.openBootstrap = func() (*os.File, error) {
@@ -105,6 +107,49 @@ func TestCheckSandboxSpecsValidatesAllRulesWithoutAdmission(t *testing.T) {
 	result, err := rt.Run(context.Background(), w)
 	if err == nil || result.Reason != ReasonRejectedAdmission || host.availCalls != 1 || backend.created {
 		t.Fatalf("result=%+v err=%v probes=%d created=%v", result, err, host.availCalls, backend.created)
+	}
+}
+
+func TestCheckSandboxSpecsReservesLaunchMetadata(t *testing.T) {
+	host := passingHost()
+	rt := &Runtime{guard: testGuardWith(host), sandbox: &SandboxConfig{
+		RootfsBase: "/tmp/root&fs", StartupTimeout: time.Second,
+		Files: []linux.File{{Source: "/trusted/tool", Target: "/bin/tool"}},
+	}}
+	spec := testSpec(workload.Spec{
+		Command: "/bin/tool", Args: []string{""},
+		Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted},
+	})
+	lifecycle, err := rt.lifecycleFor(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use the longest temporary directory name and account for JSON escaping
+	// in both the configured base and the command, within the 16 KiB request cap.
+	id := "tool-" + strings.Repeat("A", 26)
+	cfg := rt.sandbox.launchConfig(id, spec, lifecycle, "/tmp/root&fs/agentguard-rootfs-4294967295")
+	frame, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := linux.MaxConfigSize - len(frame)
+	spec.Args[0] = strings.Repeat("&", n/6) + strings.Repeat("x", n%6)
+	cfg.Argv[1] = spec.Args[0]
+	if frame, err := json.Marshal(cfg); err != nil || len(frame) != linux.MaxConfigSize {
+		t.Fatalf("expected a full launch frame, got %d bytes: %v", len(frame), err)
+	}
+	if err := rt.CheckSandboxSpecsForID([]workload.Spec{spec}, id); err != nil {
+		t.Fatalf("frame at the limit: %v", err)
+	}
+	if err := rt.CheckSandboxSpecs([]workload.Spec{spec}); err == nil {
+		t.Fatal("preflight without an ID left no room for a longer ID")
+	}
+	spec.Args[0] += "x"
+	if err := rt.CheckSandboxSpecsForID([]workload.Spec{spec}, id); err == nil {
+		t.Fatal("preflight accepted a frame one byte over the limit")
+	}
+	if host.availCalls != 0 {
+		t.Fatal("preflight probed host availability")
 	}
 }
 

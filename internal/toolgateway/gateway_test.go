@@ -190,7 +190,21 @@ func TestBindingsCannotBeClaimedOrReassigned(t *testing.T) {
 }
 
 func TestValidationAndExactStaticRules(t *testing.T) {
-	cases := map[string]func(*ToolRequest){
+	checkDenied := func(wantReason string, cases map[string]func(*ToolRequest)) {
+		for name, mutate := range cases {
+			t.Run(name, func(t *testing.T) {
+				g, b, _, calls := fixture(t)
+				r := testRequest()
+				mutate(&r)
+				got := g.Execute(context.Background(), b, r)
+				if got.Decision != Deny || got.DecisionReason != wantReason || got.Reason != wantReason ||
+					got.Outcome != NotStarted || got.WorkloadID != "" || got.Execution != nil || *calls != 0 {
+					t.Fatalf("want DENY/%s without execution, got %+v, calls=%d", wantReason, got, *calls)
+				}
+			})
+		}
+	}
+	checkDenied("invalid_request", map[string]func(*ToolRequest){
 		"relative executable":   func(r *ToolRequest) { r.Command.Executable = "sh" },
 		"unclean executable":    func(r *ToolRequest) { r.Command.Executable = "/bin/../bin/sh" },
 		"root executable":       func(r *ToolRequest) { r.Command.Executable = "/" },
@@ -209,22 +223,13 @@ func TestValidationAndExactStaticRules(t *testing.T) {
 		"unknown capability":    func(r *ToolRequest) { r.Capabilities = []Capability{"workspace.write"} },
 		"duplicate capability":  func(r *ToolRequest) { r.Capabilities = []Capability{CommandExecution, CommandExecution} },
 		"extra capability":      func(r *ToolRequest) { r.Capabilities = []Capability{CommandExecution, "network"} },
-		"changed command":       func(r *ToolRequest) { r.Command.Executable = "/bin/true" },
-		"changed argument":      func(r *ToolRequest) { r.Command.Args[1] = "printf not-approved" },
-		"changed cwd":           func(r *ToolRequest) { r.Command.WorkingDir = "/workspace" },
-		"changed env":           func(r *ToolRequest) { r.Command.Env[0] = "B=3" },
-	}
-	for name, mutate := range cases {
-		t.Run(name, func(t *testing.T) {
-			g, b, _, calls := fixture(t)
-			r := testRequest()
-			mutate(&r)
-			got := g.Execute(context.Background(), b, r)
-			if got.Decision != Deny || got.WorkloadID != "" || *calls != 0 {
-				t.Fatal(got)
-			}
-		})
-	}
+	})
+	checkDenied("no_matching_rule", map[string]func(*ToolRequest){
+		"changed command":  func(r *ToolRequest) { r.Command.Executable = "/bin/true" },
+		"changed argument": func(r *ToolRequest) { r.Command.Args[1] = "printf not-approved" },
+		"changed cwd":      func(r *ToolRequest) { r.Command.WorkingDir = "/workspace" },
+		"changed env":      func(r *ToolRequest) { r.Command.Env[0] = "B=3" },
+	})
 	g, b, _, calls := fixture(t)
 	req := testRequest()
 	req.Command.Env = []string{"A=1", "B=2"}
@@ -233,7 +238,7 @@ func TestValidationAndExactStaticRules(t *testing.T) {
 		t.Fatal(got)
 	}
 	req.Command.Args[1] = "printf not-approved"
-	if got := g.Execute(context.Background(), b, req); got.Decision != Deny || *calls != 1 {
+	if got := g.Execute(context.Background(), b, req); got.Decision != Deny || got.DecisionReason != "no_matching_rule" || *calls != 1 {
 		t.Fatal(got)
 	}
 }
@@ -270,8 +275,10 @@ func TestPolicyConfigurationIsValidatedAndCopied(t *testing.T) {
 	if _, err := newGateway(nil, testPolicy(), &collector{}); err == nil {
 		t.Fatal("nil run accepted")
 	}
-	if _, err := newGateway(run, testPolicy(), nil); err == nil {
-		t.Fatal("nil audit accepted")
+	for _, sink := range []audit.Sink{nil, audit.SinkFunc(nil), (*collector)(nil)} {
+		if g, err := newGateway(run, testPolicy(), sink); g != nil || err == nil {
+			t.Fatalf("accepted nil audit sink of type %T", sink)
+		}
 	}
 	p := testPolicy()
 	g, err := newGateway(run, p, &collector{})

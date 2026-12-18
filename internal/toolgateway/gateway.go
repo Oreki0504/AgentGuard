@@ -30,6 +30,9 @@ type Gateway struct {
 	tasks  map[string]string
 }
 
+// Use the same fixed-width, JSON-safe format for preflight and execution.
+func newWorkloadID() string { return "tool-" + rand.Text() }
+
 // New binds one immutable static policy to one trusted, preconfigured Runtime.
 // Reject any rule the configured sandbox cannot enforce before accepting tasks.
 // Use the same sink for Runtime audit to join events by workload_id.
@@ -45,7 +48,7 @@ func New(rt *agruntime.Runtime, policy StaticPolicy, sink audit.Sink) (*Gateway,
 	for i, rule := range g.policy.Rules {
 		specs[i] = rule.Command.spec(rule.Limits)
 	}
-	if err := rt.CheckSandboxSpecs(specs); err != nil {
+	if err := rt.CheckSandboxSpecsForID(specs, newWorkloadID()); err != nil {
 		return nil, fmt.Errorf("incompatible tool policy: %w", err)
 	}
 	return g, nil
@@ -56,7 +59,7 @@ func newGateway(run func(context.Context, *workload.Workload) (runner.Result, er
 	if err != nil {
 		return nil, err
 	}
-	if run == nil || sink == nil {
+	if run == nil || audit.IsNilSink(sink) {
 		return nil, fmt.Errorf("Runtime and audit sink are required")
 	}
 	// Reserve configured task IDs so an unrelated caller cannot claim one
@@ -210,7 +213,7 @@ func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolR
 		}
 		return finish()
 	}
-	w, err := g.create("tool-"+rand.Text(), buildSpec(approved))
+	w, err := g.create(newWorkloadID(), buildSpec(approved))
 	if err != nil {
 		result.Reason = "invalid_spec"
 		return finish()

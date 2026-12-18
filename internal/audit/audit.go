@@ -1,6 +1,9 @@
 package audit
 
-import "time"
+import (
+	"reflect"
+	"time"
+)
 
 type EventType string
 
@@ -47,6 +50,20 @@ type Event struct {
 
 type Sink interface {
 	Record(Event)
+}
+
+// IsNilSink also catches typed nils, such as a nil SinkFunc wrapped in a Sink.
+// Check once at construction, before any call to Record.
+func IsNilSink(s Sink) bool {
+	if s == nil {
+		return true
+	}
+	v := reflect.ValueOf(s)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
 }
 
 type SinkFunc func(Event)
