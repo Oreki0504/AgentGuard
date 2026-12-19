@@ -6,6 +6,18 @@ import (
 	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
 
+// The zero value of a policy maximum grants command execution only.
+func ceiling(a, b workload.WorkspaceAccess) workload.WorkspaceAccess {
+	switch {
+	case !a.Valid() || !b.Valid() || a == workload.WorkspaceNone || b == workload.WorkspaceNone:
+		return workload.WorkspaceNone
+	case a == workload.WorkspaceReadOnly || b == workload.WorkspaceReadOnly:
+		return workload.WorkspaceReadOnly
+	default:
+		return workload.WorkspaceReadWrite
+	}
+}
+
 type Decision string
 
 const (
@@ -15,41 +27,52 @@ const (
 
 // Rule grants only this exact command tuple to this caller and task. There are
 // no wildcards, shell parsing, executable-only grants, or agent-selected profiles.
-// Resource is a safe logical name for the operator's fixed Runtime exposure.
+// Resource is a logical label safe for audit.
 type Rule struct {
-	SubjectID string
-	TaskID    string
-	Resource  string
-	Command   Command
-	Limits    Limits
+	SubjectID          string
+	TaskID             string
+	Resource           string
+	Command            Command
+	Limits             Limits
+	MaxWorkspaceAccess workload.WorkspaceAccess
 }
 
 // StaticPolicy is operator-owned host configuration. Load it outside any
-// agent-writable workspace. New snapshots it; editing the original has no effect.
-// Empty Rules is a valid deny-all configuration. Missing metadata is invalid.
+// agent-writable workspace. New snapshots it. Empty Rules denies everything.
+// WorkspaceRoot is the private storage parent for managed tasks.
 type StaticPolicy struct {
-	ID      string
-	Version string
-	Rules   []Rule
+	ID                 string
+	Version            string
+	Rules              []Rule
+	WorkspaceRoot      string
+	MaxWorkspaceAccess workload.WorkspaceAccess
 }
 
 type Evaluation struct {
-	Decision Decision `json:"decision"`
-	Reason   string   `json:"reason"`
+	Decision      Decision                 `json:"decision"`
+	Reason        string                   `json:"reason"`
+	GrantedAccess workload.WorkspaceAccess `json:"granted_access,omitempty"`
 }
 
 type authorized struct {
-	request ToolRequest
-	rule    Rule
+	request     ToolRequest
+	rule        Rule
+	workspaceID string
+	access      workload.WorkspaceAccess
 }
 
 func compilePolicy(p StaticPolicy) (StaticPolicy, error) {
 	if !validID(p.ID) || !validID(p.Version) {
 		return StaticPolicy{}, fmt.Errorf("policy ID and version are required safe identifiers")
 	}
-	out := StaticPolicy{ID: p.ID, Version: p.Version}
+	if p.MaxWorkspaceAccess != "" && !p.MaxWorkspaceAccess.Valid() {
+		return StaticPolicy{}, fmt.Errorf("invalid operator workspace limit")
+	}
+	out := p
+	out.Rules = nil
 	for i, rule := range p.Rules {
-		if !validID(rule.SubjectID) || !validID(rule.TaskID) || !validID(rule.Resource) || !rule.Limits.valid() {
+		if !validID(rule.SubjectID) || !validID(rule.TaskID) || !validID(rule.Resource) || !rule.Limits.valid() ||
+			(rule.MaxWorkspaceAccess != "" && !rule.MaxWorkspaceAccess.Valid()) {
 			return StaticPolicy{}, fmt.Errorf("invalid static rule %d", i)
 		}
 		req, err := snapshot(ToolRequest{Command: rule.Command, Capabilities: []Capability{CommandExecution}})
@@ -73,32 +96,64 @@ func compilePolicy(p StaticPolicy) (StaticPolicy, error) {
 	return out, nil
 }
 
-// decide is pure: it cannot allocate Workloads, invoke the Runtime, or issue
-// grants. With no review flow, anything not covered by a static grant is denied.
-func decide(p StaticPolicy, subjectID, taskID string, req ToolRequest) (Evaluation, authorized) {
-	copy, err := snapshot(req)
-	if err != nil {
-		return Evaluation{Deny, "invalid_request"}, authorized{}
-	}
-	for _, rule := range p.Rules {
-		if rule.SubjectID == subjectID && rule.TaskID == taskID && sameCommand(rule.Command, copy.Command) {
-			return Evaluation{Allow, "static_rule"}, authorized{request: copy, rule: rule}
+func (p StaticPolicy) limit(r Rule, t *task) workload.WorkspaceAccess {
+	return ceiling(ceiling(p.MaxWorkspaceAccess, r.MaxWorkspaceAccess), t.maxAccess)
+}
+
+// Binding supplies the actual mount path and frame size. Validate all possible
+// grants for this task before publishing its first binding.
+func (p StaticPolicy) taskSpecs(t *task) []workload.Spec {
+	var specs []workload.Spec
+	for _, r := range p.Rules {
+		if r.TaskID != t.taskID {
+			continue
+		}
+		maximum := p.limit(r, t)
+		for _, mode := range []workload.WorkspaceAccess{workload.WorkspaceNone, workload.WorkspaceReadOnly, workload.WorkspaceReadWrite} {
+			if ceiling(mode, maximum) == mode {
+				specs = append(specs, r.Command.spec(r.Limits, t.workspaceID, mode))
+			}
 		}
 	}
-	return Evaluation{Deny, "no_matching_rule"}, authorized{}
+	return specs
 }
 
-// buildSpec is reachable only with an internal authorization produced from the
-// same snapshotted request. No exported API accepts a caller-supplied decision.
+// decide is pure. In particular, previewing an access mode cannot provision a
+// workspace, open a host file, allocate a Workload or issue a grant.
+func decide(p StaticPolicy, t *task, req ToolRequest) (Evaluation, authorized) {
+	snap, err := snapshot(req)
+	if err != nil {
+		return Evaluation{Decision: Deny, Reason: "invalid_request"}, authorized{}
+	}
+	for _, rule := range p.Rules {
+		if rule.SubjectID != t.subjectID || rule.TaskID != t.taskID || !sameCommand(rule.Command, snap.Command) {
+			continue
+		}
+		maximum := p.limit(rule, t)
+		mode := snap.WorkspaceAccess
+		if mode == "" {
+			mode = maximum
+			if t.source == attached {
+				mode = ceiling(mode, workload.WorkspaceReadOnly)
+			}
+		} else if ceiling(mode, maximum) != mode {
+			return Evaluation{Decision: Deny, Reason: "workspace_access_exceeded"}, authorized{}
+		}
+		return Evaluation{Decision: Allow, Reason: "static_rule", GrantedAccess: mode},
+			authorized{request: snap, rule: rule, workspaceID: t.workspaceID, access: mode}
+	}
+	return Evaluation{Decision: Deny, Reason: "no_matching_rule"}, authorized{}
+}
+
+// Only the internal authorization from the same request snapshot reaches here.
 func buildSpec(a authorized) workload.Spec {
-	return a.request.Command.spec(a.rule.Limits)
+	return a.request.Command.spec(a.rule.Limits, a.workspaceID, a.access)
 }
 
-// Static rules and validated requests use the same execution constraints.
-func (c Command) spec(limits Limits) workload.Spec {
+func (c Command) spec(limits Limits, id string, access workload.WorkspaceAccess) workload.Spec {
 	return workload.Spec{
 		Command: c.Executable, Args: c.Args, WorkingDir: c.WorkingDir, Env: c.Env,
 		Timeout: limits.Timeout, Resources: limits.Resources,
-		Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted},
+		Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted, WorkspaceID: id, Workspace: access},
 	}
 }

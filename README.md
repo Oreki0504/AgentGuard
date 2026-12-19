@@ -7,9 +7,9 @@
 The project separates **security policy** from **enforcement** so that agent-controlled actions can be evaluated, constrained, isolated, and audited before they reach sensitive host capabilities.
 
 > **Status:** Early development.  
-> The current implementation supports **Tool Gateway static authorization (3B)**.
-> The restricted sandbox (3A) and static Tool Gateway (3B) passed their
-> host integration tests on the Linux development machine.
+> **Task workspaces and per-request access (3C)** passed host integration
+> tests on the Linux development machine. Each command runs in a fresh
+> restricted sandbox and can share files within its task.
 > See [`docs/TOOL_GATEWAY.md`](docs/TOOL_GATEWAY.md) for the in-process API and its limits.
 
 ---
@@ -202,7 +202,7 @@ Development is incremental:
 Phase 0   Design Baseline
 Phase 1   Execution Core
 Phase 2   Workload + Linux Sandbox
-Phase 3   Tool Gateway MVP          <- Next up is 3C, workspace permissions
+Phase 3   Tool Gateway MVP          <- Next up is 3D, human approval
 Phase 4   Model Gateway MVP
 Phase 5   Network Gateway MVP
 Phase 6   Unified Policy Engine
@@ -248,9 +248,12 @@ The first sandbox backend will use Linux security mechanisms directly.
 
 ## Development Status
 
-The in-process Tool Gateway matches exact commands against operator rules.
-It requires a restricted sandbox and checks the configured limits before
-accepting tasks. Per-request workspace modes and human review are pending.
+The [in-process Tool Gateway](docs/TOOL_GATEWAY.md) matches exact commands
+against operator rules and runs each in a fresh restricted sandbox. Managed
+workspaces retain files across commands. Attached projects default to
+read-only. [Phase 3C host tests](docs/PHASE_3C.md#host-verification) passed
+on 2026-12-19 for all three access modes, task isolation and cleanup.
+Human approval is the next milestone.
 
 Phase 2 acceptance is complete on the tested Linux development host.
 On 2026-12-18 the installed Launcher and [Bootstrap](docs/BOOTSTRAP.md)

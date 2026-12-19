@@ -1,0 +1,98 @@
+package runtime
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
+	"github.com/Oreki0504/AgentGuard/internal/workload"
+)
+
+// Workspace pins a trusted task directory for the lifetime of its binding.
+// The Workload carries only the logical identity and authorized access.
+type Workspace struct {
+	id  string
+	dir *os.File
+}
+
+// OpenWorkspace rejects non-canonical paths and symlinks at any level.
+func OpenWorkspace(id, path string) (*Workspace, error) {
+	if id == "" || !utf8.ValidString(path) {
+		return nil, fmt.Errorf("invalid workspace identity or path")
+	}
+	dir, err := linux.PinDirectory(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Workspace{id: id, dir: dir}, nil
+}
+
+// Check rejects missing, replaced and closed bindings. The session verifies
+// its own mount descriptor against the same pin again before launch.
+func (ws *Workspace) Check() error {
+	if ws == nil || ws.dir == nil {
+		return fmt.Errorf("missing workspace binding")
+	}
+	return linux.CheckDirectory(ws.dir)
+}
+
+// Matches verifies that the pin identifies an allocation recorded by its owner.
+func (ws *Workspace) Matches(info os.FileInfo) bool {
+	if ws == nil || ws.dir == nil || info == nil {
+		return false
+	}
+	pinned, err := ws.dir.Stat()
+	return err == nil && os.SameFile(info, pinned)
+}
+
+// Close releases the pin after all requests have drained. It never removes files.
+func (ws *Workspace) Close() error {
+	if ws == nil || ws.dir == nil {
+		return os.ErrInvalid
+	}
+	return ws.dir.Close()
+}
+
+func rejectWorkspace(err error) error {
+	return &RejectedError{Reason: ReasonRejectedSecurity, Detail: "workspace", Err: err}
+}
+
+// forWorkspace is shared by policy preflight and execution. Only initial
+// policy preflight may validate a none mapping before a directory exists.
+func (base *SandboxConfig) forWorkspace(intent workload.SecuritySpec, ws *Workspace) (*SandboxConfig, error) {
+	if base == nil || intent.Isolation != workload.IsolationRestricted || !intent.Workspace.Valid() {
+		return nil, rejectWorkspace(fmt.Errorf("missing restricted workspace intent"))
+	}
+	// Discard every legacy directory mapping, including workspace and
+	// scratch aliases. The Guest always has private /tmp and, for none,
+	// a private /workspace. Never edit the shared backing array.
+	s := *base
+	s.Mounts = nil
+	if ws == nil && intent.Workspace == workload.WorkspaceNone {
+		return &s, nil
+	}
+	if ws == nil || ws.id != intent.WorkspaceID {
+		return nil, rejectWorkspace(fmt.Errorf("workspace identity mismatch"))
+	}
+	if err := ws.Check(); err != nil {
+		return nil, rejectWorkspace(err)
+	}
+	path := ws.dir.Name()
+	inside := func(name string) bool {
+		return name == path || strings.HasPrefix(name, path+"/")
+	}
+	if inside(s.Launcher) || inside(linux.BootstrapPath) || inside(s.RootfsBase) {
+		return nil, rejectWorkspace(fmt.Errorf("workspace overlaps sandbox infrastructure"))
+	}
+	for _, file := range s.Files {
+		if inside(file.Source) {
+			return nil, rejectWorkspace(fmt.Errorf("workspace overlaps approved file"))
+		}
+	}
+	if intent.Workspace != workload.WorkspaceNone {
+		s.Mounts = []linux.BindMount{{Source: path, Target: "/workspace", ReadOnly: intent.Workspace == workload.WorkspaceReadOnly}}
+	}
+	return &s, nil
+}

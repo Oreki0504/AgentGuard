@@ -58,6 +58,11 @@ func sandboxIntegrationConfig(t *testing.T) Config {
 
 func runSandboxIntegration(t *testing.T, cfg Config, spec workload.Spec, mutate ...func(*runner.Request)) (runner.Result, *workload.Workload, []audit.Event, error) {
 	t.Helper()
+	return runBoundSandboxIntegration(t, cfg, spec, nil, mutate...)
+}
+
+func runBoundSandboxIntegration(t *testing.T, cfg Config, spec workload.Spec, ws *Workspace, mutate ...func(*runner.Request)) (runner.Result, *workload.Workload, []audit.Event, error) {
+	t.Helper()
 	var events []audit.Event
 	cfg.Audit = audit.SinkFunc(func(e audit.Event) { events = append(events, e) })
 	rt, err := New(cfg)
@@ -87,7 +92,13 @@ func runSandboxIntegration(t *testing.T, cfg Config, spec workload.Spec, mutate 
 		}
 		return runner.Run(ctx, req)
 	}
-	result, runErr := rt.Run(context.Background(), w)
+	run := rt.Run
+	if ws != nil {
+		run = func(ctx context.Context, w *workload.Workload) (runner.Result, error) {
+			return rt.RunWithWorkspace(ctx, w, ws)
+		}
+	}
+	result, runErr := run(context.Background(), w)
 	t.Logf("READY=%d guest_exit=%d state=%s error=%v stdout=%q stderr=%q", readyCount, result.ExitCode, w.State(), runErr, result.Stdout, result.Stderr)
 	if readyCount > 1 || (runErr == nil && readyCount != 1) {
 		t.Fatalf("invalid readiness count: %d", readyCount)
@@ -107,6 +118,40 @@ func runSandboxIntegration(t *testing.T, cfg Config, spec workload.Spec, mutate 
 func sandboxSpec(command string, args ...string) workload.Spec {
 	return workload.Spec{Command: command, Args: args, Timeout: 5 * time.Second,
 		Resources: workload.ResourceSpec{MemoryBytes: 128 * 1024 * 1024, MaxTasks: 128, CPUMilliCores: 1000}}
+}
+
+// Check cleanup of the exact per-run cgroup and rootfs while a task keeps
+// its pin across launches. A legacy writable alias must never be inherited.
+func TestSandboxWorkspaceIntegration(t *testing.T) {
+	cfg := sandboxIntegrationConfig(t)
+	dir := t.TempDir()
+	ws, err := OpenWorkspace("task-workspace", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	cfg.Sandbox.Mounts = []linux.BindMount{{Source: dir, Target: "/workspace"}, {Source: dir, Target: "/scratch"}}
+	for _, tc := range []struct {
+		mode    workload.WorkspaceAccess
+		command string
+	}{
+		{workload.WorkspaceReadWrite, `printf 'persisted\n' > marker && printf scratch > /tmp/probe`},
+		{workload.WorkspaceNone, `test ! -e marker && printf private > marker`},
+		{workload.WorkspaceReadOnly, `read -r data < marker && test "$data" = persisted && ! (printf changed > marker)`},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			spec := sandboxSpec("/bin/sh", "-c", "test ! -e /scratch && test ! -e /tmp/probe && "+tc.command)
+			spec.Security = workload.SecuritySpec{Isolation: workload.IsolationRestricted, WorkspaceID: ws.id, Workspace: tc.mode}
+			spec.WorkingDir = "/workspace"
+			result, w, _, err := runBoundSandboxIntegration(t, cfg, spec, ws)
+			if err != nil || w.State() != workload.StateFinished || result.ExitCode != 0 || !result.GuestExited || result.CleanupFailed || result.ResourcesRetained {
+				t.Fatalf("result=%+v state=%s err=%v", result, w.State(), err)
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "marker")); err != nil || string(data) != "persisted\n" {
+				t.Fatalf("host marker=%q err=%v", data, err)
+			}
+		})
+	}
 }
 
 func TestSandboxExecutionIntegration(t *testing.T) {

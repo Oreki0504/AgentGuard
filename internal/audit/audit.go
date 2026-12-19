@@ -32,6 +32,11 @@ type Event struct {
 	Type       EventType `json:"type"`
 	WorkloadID string    `json:"workload_id,omitempty"`
 
+	WorkspaceID     string `json:"workspace_id,omitempty"`
+	WorkspaceSource string `json:"workspace_source,omitempty"`
+	RequestedAccess string `json:"requested_access,omitempty"`
+	GrantedAccess   string `json:"granted_access,omitempty"`
+
 	Gateway       string `json:"gateway,omitempty"`
 	TaskID        string `json:"task_id,omitempty"`
 	RequestID     string `json:"request_id,omitempty"`

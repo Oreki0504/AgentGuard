@@ -8,8 +8,10 @@
 >
 > This file defines **what to build, in what order, and how to know each phase is complete**.
 
-**Current focus — Phase 3C, workspace permissions.** The restricted intent
-(3A) and static Tool Gateway (3B) passed their host tests on 2026-12-18.
+**Current focus — Phase 3D, human approval.**
+The restricted intent (3A) and static Tool Gateway (3B) passed host tests
+on 2026-12-18. [Task workspaces and per-request access (3C)](PHASE_3C.md)
+passed on 2026-12-19.
 Each Gateway uses local decisions until all three MVPs pass acceptance.
 
 ---
@@ -275,23 +277,33 @@ The [Tool Gateway](TOOL_GATEWAY.md) binds a verified caller and task to an
 exact command, arguments, working directory and environment. It validates
 the entire policy against the configured Runtime before accepting requests.
 Only `ALLOW` reaches execution. Without a review channel, uncovered requests
-receive `DENY`. The sandbox uses fixed operator-owned mounts.
+receive `DENY`. The 3B profile used fixed operator-owned mounts.
 
 [`TestGatewaySandboxIntegration`](../internal/toolgateway/integration_test.go)
 verified that an excessive memory limit prevented Gateway construction,
 a denied command created no Workload and two allowed commands completed
 with distinct Workload IDs and correlated cleanup events.
 
+### Phase 3C — Task workspaces and per-request access
+
+[Accepted on the development host on 2026-12-19](PHASE_3C.md#host-verification).
+The Gateway retains task files across fresh sandbox runs. A verified owner
+can retrieve managed output after closing the task. Existing projects default
+to a read-only binding. Each request receives `none`, `read_only` or
+`read_write` within the operator, exact rule and task binding limits.
+
+[`TestGatewayWorkspaceIntegration`](../internal/toolgateway/workspace_integration_test.go)
+and [`TestSandboxWorkspaceIntegration`](../internal/runtime/sandbox_integration_test.go)
+verified continuity, isolation, concurrent modes, cancellation, cleanup,
+directory identity, socket restrictions and redacted audit correlation.
+
 ### Remaining Tool Gateway work
 
-- **3C — Workspace permissions.** Enforce read-only and writable access per
-  request. Verify that a program given read-only access cannot write to the
-  host workspace. Reject unsupported capabilities and test default network
-  restrictions.
 - **3D — Human approval.** Evaluate `REQUIRE_APPROVAL` only inside the
   operator's approval boundary. Bind grants to the verified caller, task,
-  operation, resources, effective limits and policy version. Recheck them
-  before execution. Approval cannot weaken the Security Baseline.
+  operation, workspace identity and mode, resources, effective limits and
+  policy version. Recheck them before execution. Approval cannot weaken
+  the Security Baseline.
 - **3E — End-to-end acceptance.** Verify one-use grants under concurrent
   retries, expiry, task completion, cancellation and cleanup. Correlate
   review events with the request, final decision and Workload.
@@ -302,7 +314,10 @@ with distinct Workload IDs and correlated cleanup events.
 - [ ] Tool Gateway validates incoming requests.
 - [ ] Every protected tool request receives an explicit authorization decision.
 - [ ] Denied and pending requests never create a Workload.
-- [ ] Default reads succeed without a prompt. Eligible writes require approval. Writes outside the boundary are denied without prompting.
+- [x] A new managed task starts empty. A second Workload reads the first Workload's output. The owner can retrieve it after task closure.
+- [x] A different managed task cannot read the first task's files. Closing an attached task never removes the user's project.
+- [x] A request with `none` cannot access task files. Read-only requests cannot modify them. Authorized writes persist. Unsupported capabilities create no Workloads.
+- [ ] Requests within default permissions run without prompting. In 3D, additional eligible writes require approval. Writes outside the boundary are denied without prompting.
 - [ ] Allowed execution requests create a validated WorkloadSpec.
 - [ ] Sandbox execution respects the authorized constraints and the Security Baseline.
 - [ ] ToolResult reports execution outcome consistently.

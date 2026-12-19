@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -21,13 +22,17 @@ type Binding struct {
 	subjectID, taskID string
 }
 
+type runWorkspace func(context.Context, *workload.Workload, *agruntime.Workspace) (runner.Result, error)
+
 type Gateway struct {
-	policy StaticPolicy
-	audit  audit.Sink
-	run    func(context.Context, *workload.Workload) (runner.Result, error)
-	create func(string, workload.Spec) (*workload.Workload, error)
-	mu     sync.Mutex
-	tasks  map[string]string
+	policy   StaticPolicy
+	audit    audit.Sink
+	run      runWorkspace
+	check    func([]workload.Spec, string, *agruntime.Workspace) error
+	rootInfo os.FileInfo
+	create   func(string, workload.Spec) (*workload.Workload, error)
+	mu       sync.Mutex
+	tasks    map[string]*task
 }
 
 // Use the same fixed-width, JSON-safe format for preflight and execution.
@@ -40,21 +45,24 @@ func New(rt *agruntime.Runtime, policy StaticPolicy, sink audit.Sink) (*Gateway,
 	if rt == nil {
 		return nil, fmt.Errorf("sandbox Runtime is required")
 	}
-	g, err := newGateway(rt.Run, policy, sink)
+	g, err := newGateway(rt.RunWithWorkspace, policy, sink)
 	if err != nil {
 		return nil, err
 	}
+	g.check = rt.CheckWorkspaceSpecsForID
+	// Validate the whole policy before binding. The real directory mapping
+	// is checked again at bind time, before admitting any requests.
 	specs := make([]workload.Spec, len(g.policy.Rules))
 	for i, rule := range g.policy.Rules {
-		specs[i] = rule.Command.spec(rule.Limits)
+		specs[i] = rule.Command.spec(rule.Limits, "preflight", workload.WorkspaceNone)
 	}
-	if err := rt.CheckSandboxSpecsForID(specs, newWorkloadID()); err != nil {
+	if err := g.check(specs, newWorkloadID(), nil); err != nil {
 		return nil, fmt.Errorf("incompatible tool policy: %w", err)
 	}
 	return g, nil
 }
 
-func newGateway(run func(context.Context, *workload.Workload) (runner.Result, error), policy StaticPolicy, sink audit.Sink) (*Gateway, error) {
+func newGateway(run runWorkspace, policy StaticPolicy, sink audit.Sink) (*Gateway, error) {
 	p, err := compilePolicy(policy)
 	if err != nil {
 		return nil, err
@@ -62,51 +70,30 @@ func newGateway(run func(context.Context, *workload.Workload) (runner.Result, er
 	if run == nil || audit.IsNilSink(sink) {
 		return nil, fmt.Errorf("Runtime and audit sink are required")
 	}
-	// Reserve configured task IDs so an unrelated caller cannot claim one
-	// before its owner binds. Only trusted ingress can issue a Binding.
-	tasks := make(map[string]string)
+	info, err := storageRoot(p.WorkspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("workspace storage: %w", err)
+	}
+	// Reserve configured task IDs before the first binding.
+	tasks := make(map[string]*task)
 	for _, rule := range p.Rules {
-		tasks[rule.TaskID] = rule.SubjectID
+		tasks[rule.TaskID] = &task{subjectID: rule.SubjectID, taskID: rule.TaskID}
 	}
-	return &Gateway{policy: p, audit: sink, run: run, create: workload.New, tasks: tasks}, nil
-}
-
-// BindTask is called only after the host integration verifies caller/task
-// identity. It rejects reassigning an existing task to another caller. Never
-// expose this method directly as an Agent tool or populate it from request JSON.
-func (g *Gateway) BindTask(subjectID, taskID string) (Binding, error) {
-	if !g.ready() || !validID(subjectID) || !validID(taskID) {
-		return Binding{}, fmt.Errorf("invalid trusted binding")
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if subject, ok := g.tasks[taskID]; ok && subject != subjectID {
-		return Binding{}, fmt.Errorf("conflicting task binding")
-	}
-	g.tasks[taskID] = subjectID
-	return Binding{gateway: g, subjectID: subjectID, taskID: taskID}, nil
+	return &Gateway{policy: p, audit: sink, run: run, create: workload.New, tasks: tasks, rootInfo: info}, nil
 }
 
 func (g *Gateway) ready() bool {
 	return g != nil && g.run != nil && g.create != nil && g.audit != nil && g.tasks != nil
 }
 
-func (g *Gateway) bound(b Binding) bool {
-	if !g.ready() || b.gateway != g {
-		return false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return b.subjectID != "" && g.tasks[b.taskID] == b.subjectID
-}
-
 // Evaluate is an offline preview, not an execution token. Execute revalidates
 // the current request; changing it after a preview cannot reuse the decision.
 func (g *Gateway) Evaluate(b Binding, req ToolRequest) Evaluation {
-	if !g.bound(b) {
-		return Evaluation{Deny, "unverified_binding"}
+	t := g.acquire(b, false)
+	if t == nil {
+		return Evaluation{Decision: Deny, Reason: "unverified_binding"}
 	}
-	eval, _ := decide(g.policy, b.subjectID, b.taskID, req)
+	eval, _ := decide(g.policy, t, req)
 	return eval
 }
 
@@ -168,37 +155,43 @@ func runtimeReason(run runner.Result) string {
 // the final Outcome. Reason reports a denial, a pre-execution failure, or the
 // Runtime reason when available. Otherwise it falls back to the outcome code.
 type ToolResult struct {
-	TaskID         string     `json:"task_id,omitempty"`
-	RequestID      string     `json:"request_id"`
-	SubjectID      string     `json:"subject_id,omitempty"`
-	WorkloadID     string     `json:"workload_id,omitempty"`
-	Decision       Decision   `json:"decision"`
-	DecisionReason string     `json:"decision_reason"`
-	Reason         string     `json:"reason"`
-	Outcome        Outcome    `json:"outcome"`
-	Execution      *Execution `json:"execution,omitempty"`
+	GrantedAccess  workload.WorkspaceAccess `json:"granted_access,omitempty"`
+	TaskID         string                   `json:"task_id,omitempty"`
+	RequestID      string                   `json:"request_id"`
+	SubjectID      string                   `json:"subject_id,omitempty"`
+	WorkloadID     string                   `json:"workload_id,omitempty"`
+	Decision       Decision                 `json:"decision"`
+	DecisionReason string                   `json:"decision_reason"`
+	Reason         string                   `json:"reason"`
+	Outcome        Outcome                  `json:"outcome"`
+	Execution      *Execution               `json:"execution,omitempty"`
 }
 
 // Execute is the protected ingress. DENY never constructs a Workload, allocates
 // a Workload ID or invokes Runtime. ALLOW never retries after a Runtime failure.
 func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolResult {
 	result := ToolResult{RequestID: "req-" + rand.Text(), Outcome: NotStarted}
-	resource := ""
+	t := g.acquire(b, true)
+	if t != nil {
+		defer func() { t.release(result) }()
+	}
+	log := workspaceAudit(t, req.WorkspaceAccess)
 	finish := func() ToolResult {
-		g.record(audit.EventToolCompleted, result, resource)
+		g.record(audit.EventToolCompleted, result, log)
 		return result
 	}
-	eval := Evaluation{Deny, "unverified_binding"}
+	eval := Evaluation{Decision: Deny, Reason: "unverified_binding"}
 	var approved authorized
-	if g.bound(b) {
+	if t != nil {
 		result.TaskID, result.SubjectID = b.taskID, b.subjectID
-		eval, approved = decide(g.policy, b.subjectID, b.taskID, req)
+		eval, approved = decide(g.policy, t, req)
 	}
 	result.Decision, result.DecisionReason, result.Reason = eval.Decision, eval.Reason, eval.Reason
 	if eval.Decision == Allow {
-		resource = approved.rule.Resource
+		log.Resource = approved.rule.Resource
+		result.GrantedAccess = eval.GrantedAccess
 	}
-	g.record(audit.EventToolDecision, result, resource)
+	g.record(audit.EventToolDecision, result, log)
 	if eval.Decision != Allow {
 		return finish()
 	}
@@ -206,7 +199,11 @@ func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolR
 		result.Reason = "invalid_context"
 		return finish()
 	}
-	if err := ctx.Err(); err != nil {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(t.ctx, cancel)
+	defer stop()
+	if err := ctx.Err(); err != nil || t.ctx.Err() != nil {
 		result.Reason = "request_canceled"
 		if err == context.DeadlineExceeded {
 			result.Reason = "request_deadline"
@@ -219,10 +216,10 @@ func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolR
 		return finish()
 	}
 	result.WorkloadID = w.ID()
-	g.record(audit.EventToolExecution, result, resource)
-	run, err := g.run(ctx, w)
+	g.record(audit.EventToolExecution, result, log)
+	run, err := g.run(ctx, w, t.workspace)
 	result.Execution = &Execution{State: w.State(), ExitCode: run.ExitCode, LauncherSignal: run.Signal,
-		GuestExited: run.GuestExited, Stdout: run.Stdout, Stderr: run.Stderr,
+		GuestExited: run.GuestExited, Stdout: t.guestOutput(run.Stdout), Stderr: t.guestOutput(run.Stderr),
 		StdoutTruncated: run.StdoutTruncated, StderrTruncated: run.StderrTruncated,
 		Duration: run.Duration, DescendantsKilled: run.DescendantsKilled,
 		RuntimeReason: runtimeReason(run), TimedOut: run.TimedOut, Canceled: run.Canceled,
@@ -248,7 +245,22 @@ func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolR
 	return finish()
 }
 
-func (g *Gateway) record(kind audit.EventType, result ToolResult, resource string) {
+// Only normalized modes are safe to record. Never log arbitrary request text.
+func workspaceAudit(t *task, mode workload.WorkspaceAccess) audit.Event {
+	requested := string(mode)
+	if mode == "" {
+		requested = "default"
+	} else if !mode.Valid() {
+		requested = "invalid"
+	}
+	e := audit.Event{RequestedAccess: requested}
+	if t != nil {
+		e.WorkspaceID, e.WorkspaceSource = t.workspaceID, t.source
+	}
+	return e
+}
+
+func (g *Gateway) record(kind audit.EventType, result ToolResult, event audit.Event) {
 	if g == nil || g.audit == nil {
 		return
 	}
@@ -260,9 +272,11 @@ func (g *Gateway) record(kind audit.EventType, result ToolResult, resource strin
 	if e := result.Execution; e != nil && result.Outcome == CleanupFailed {
 		detail = fmt.Sprintf("cleanup_failed=%t,resources_retained=%t", e.CleanupFailed, e.ResourcesRetained)
 	}
-	g.audit.Record(audit.Event{Time: time.Now(), Type: kind, Gateway: "tool",
-		TaskID: result.TaskID, RequestID: result.RequestID, SubjectID: result.SubjectID,
-		WorkloadID: result.WorkloadID, Action: string(CommandExecution), Resource: resource,
-		PolicyID: g.policy.ID, PolicyVersion: g.policy.Version, Decision: string(result.Decision),
-		Reason: result.Reason, Detail: detail, Outcome: outcome})
+	event.Time, event.Type, event.Gateway = time.Now(), kind, "tool"
+	event.TaskID, event.RequestID, event.SubjectID = result.TaskID, result.RequestID, result.SubjectID
+	event.WorkloadID, event.Action = result.WorkloadID, string(CommandExecution)
+	event.PolicyID, event.PolicyVersion = g.policy.ID, g.policy.Version
+	event.Decision, event.GrantedAccess = string(result.Decision), string(result.GrantedAccess)
+	event.Reason, event.Detail, event.Outcome = result.Reason, detail, outcome
+	g.audit.Record(event)
 }

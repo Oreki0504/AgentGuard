@@ -32,3 +32,24 @@ func TestSecurityIntentValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkspaceIntent(t *testing.T) {
+	for _, mode := range []WorkspaceAccess{WorkspaceNone, WorkspaceReadOnly, WorkspaceReadWrite} {
+		intent := SecuritySpec{Isolation: IsolationRestricted, Workspace: mode, WorkspaceID: "ws-test"}
+		w, err := New("run", Spec{Command: "/bin/sh", Security: intent})
+		if err != nil || w.Spec().Security != intent {
+			t.Fatalf("workspace %s: %v", mode, err)
+		}
+	}
+	for _, intent := range []SecuritySpec{
+		{Workspace: WorkspaceNone, WorkspaceID: "ws-test"},
+		{Isolation: IsolationRestricted, WorkspaceID: "ws-test"},
+		{Isolation: IsolationRestricted, Workspace: WorkspaceNone},
+		{Isolation: IsolationRestricted, Workspace: WorkspaceReadOnly, WorkspaceID: "/host/path"},
+		{Isolation: IsolationRestricted, Workspace: "write", WorkspaceID: "ws-test"},
+	} {
+		if _, err := New("run", Spec{Command: "/bin/sh", Security: intent}); err == nil {
+			t.Fatalf("accepted %+v", intent)
+		}
+	}
+}
