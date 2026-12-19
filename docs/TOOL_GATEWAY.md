@@ -1,4 +1,4 @@
-# Tool Gateway static authorization (3B)
+# Tool Gateway static authorization and task workspaces (3B–3C)
 
 The trusted Agent Runtime constructs an in-process Gateway from
 `internal/toolgateway` and calls `Execute`. Only the operator CLI
@@ -10,26 +10,75 @@ restricted sandbox.
 One gateway binds an immutable static policy to one preconfigured Sandbox
 Runtime. The host integration is trusted to verify caller/task identity and load
 rules from operator-owned configuration, outside an agent-writable workspace.
-`BindTask(subjectID, taskID)` creates an opaque in-process binding after that
-verification. Do not expose `BindTask`, `New`, policy configuration or Runtime
-configuration as Agent tools. A task ID by itself grants no permission.
+After verification the host calls `BindTask` or `AttachTask` to obtain an
+opaque in-process binding. Keep all task management, policy, storage and
+Runtime configuration APIs private to the host. A task ID by itself grants no permission.
 `New` rejects rules assigning the same task to different subjects. A configured
 task ID is reserved for its owner even before the first binding. The Gateway
 rejects reassignment, a zero binding and another gateway's binding. Task IDs
 must be unique for the lifetime of a Gateway.
 
 `ToolRequest` contains a command, arguments, guest working directory, explicit
-environment, requested capabilities and an optional activity label. It cannot
-set subject/task/request/Workload IDs, policy, approval, profiles, mounts, security
-mode or host execution flags. A future transport must reject unknown input
+environment, requested capabilities, optional `workspace_access` and an
+optional activity label. It cannot set subject/task/request/Workload IDs,
+policy, approval, profiles, mounts, security mode or host execution flags. A future transport must reject unknown input
 fields and keep binding establishment separate from request decoding.
 
-The only supported capability is `command.execute`. Every allowed command runs
-with the same trusted Runtime files and mounts, **including any writable
-workspace**. A rule's `Resource` names that exposure for audit. It cannot alter
-the mounts. Use a read-only host mapping for read-only access. Requests for
-additional capabilities are denied. See the [Linux sandbox boundary](THREAT_MODEL.md#linux-sandbox-implementation-boundary)
-for the current socket restrictions and shared network namespace.
+The only supported capability is `command.execute`. A rule's `Resource`
+provides a safe logical label for audit. The agent can request a level of
+file access but cannot specify the workspace identity or host path.
+
+## Task ownership and storage
+
+- **Managed tasks** use `BindTask(subjectID, taskID)`. Configure
+  `StaticPolicy.WorkspaceRoot` with an existing clean absolute directory owned
+  by the effective host user. Use mode `0700` under an operator-controlled
+  parent. Group or other write access, symlinks and `/` are rejected. Each
+  task gets a new private directory, with a name independent of its audit ID.
+- **Attached tasks** use `AttachTask(subjectID, taskID, projectPath, maxAccess)`.
+  Select a trusted existing directory outside the storage tree. Paths that
+  overlap the managed root, symlinks and missing projects are rejected. Passing `""` sets the
+  binding maximum to `read_only`. A writable attachment needs an explicit
+  `workload.WorkspaceReadWrite` from the host.
+- Concurrent opens of the same active task reuse its binding. A change of
+  owner, source, directory identity or binding maximum fails. Use a fresh task
+  ID after close. The Gateway retains the reservation for its lifetime.
+- Call `CloseTask(binding)` to stop admission and drain admitted requests, or
+  `CancelTask(binding)` to also cancel them. Both wait for execution and
+  cleanup, including requests between authorization and Workload creation.
+  Call one terminal operation per task from outside the execution callbacks.
+- On success, store `TaskOutput.Path` privately for the verified owner of a
+  managed task. The owner can inspect the retained files and explicitly
+  remove that directory when done. An attached project stays in place and
+  returns an empty path. Cancellation or an unsuccessful allowed request
+  marks `Partial`. A cleanup failure blocks further admission. Close still
+  releases the binding and reports an error with no output path if cleanup
+  or managed directory identity cannot be confirmed.
+
+**Migrating a 3B integration.** Set the storage root before using `BindTask`.
+Leaving it empty supports attached tasks only. Set both policy and rule
+`MaxWorkspaceAccess` to permit file access. A zero maximum grants `none`.
+Gateway runs keep the approved executable and library files and discard all
+fixed directory mounts. Scratch is the existing private `/tmp` in each
+sandbox. The standalone CLI retains its own workspace and scratch mappings.
+
+## Per-request access
+
+The effective maximum is the lowest of the operator, exact rule and binding
+limits in the order `none < read_only < read_write`. An omitted mode
+uses that maximum for managed tasks. Attached tasks also cap the default at
+`read_only`, even when writable. An explicit lower mode is preserved.
+An excessive mode, unknown mode or extra capability yields `DENY` before
+Workload creation. `Evaluate` and `Execute` report the grant as `granted_access`.
+
+| Grant | Guest view of `/workspace` |
+| --- | --- |
+| `none` | Empty private writable tmpfs, discarded at exit |
+| `read_only` | Task directory mounted read-only. Concurrent writers may change its contents. |
+| `read_write` | Changes persist in the bound directory, including direct edits to a writable attachment. |
+
+See the [workspace acceptance record](PHASE_3C.md) and the
+[Linux sandbox boundary](THREAT_MODEL.md#linux-sandbox-implementation-boundary).
 
 ## Static decision and execution
 
@@ -38,9 +87,9 @@ configured Runtime. A missing sandbox, a rule exceeding the effective timeout,
 memory, task or CPU limits, or an unmapped executable rejects the entire
 configuration. The 64 KiB launch frame limit applies after JSON escaping,
 including the generated Workload ID and the longest temporary rootfs path
-under the configured base. This check creates no Workloads and does not probe
-free resources. Runtime checks the actual launch configuration and current
-capacity at execution.
+under the configured base. Opening the task repeats preflight with the real
+directory and every permitted mode. Neither check allocates a Workload.
+Runtime verifies the pinned directory and current capacity again on launch.
 
 1. Validate the trusted binding and snapshot the request. Require a clean
    absolute guest executable and working directory, valid bounded arguments and
@@ -51,7 +100,7 @@ capacity at execution.
    subject/task against a static rule. There are no wildcard or executable-only
    grants. A matching shell command authorizes that exact shell program text,
    not arbitrary arguments. Activity labels have no authority.
-3. Without a match, return `DENY`. 3B has no review channel. Denial leaves
+3. Without a matching grant, return `DENY`. Review belongs to 3D. Denial leaves
    the Workload ID unset and skips Workload creation and Runtime invocation.
 4. Only `ALLOW` reaches the internal builder. It uses the same validated snapshot
    and trusted rule's timeout/resource limits, and always sets
@@ -70,7 +119,9 @@ For example, if startup times out and cleanup fails, the result retains
 `reason=startup_timeout`. The execution record preserves the bounded
 `runtime_reason` and independent `timed_out`, `canceled`, `cleanup_failed`
 and `resources_retained` flags. The caller also receives stdout and stderr
-with truncation flags.
+with truncation flags. Literal workspace paths and their mount-listing escape
+form are replaced with `/workspace`. Treat Guest output as untrusted data.
+This convenience filter cannot conceal arbitrary encoded content.
 
 `Evaluate(binding, request)` is an offline preview with no audit, Workload or
 Runtime side effects. It is not an authorization token. `Execute` rechecks a new
@@ -80,34 +131,57 @@ modify input slices while a call is copying them.
 
 ## Host integration sketch
 
-Given an existing `*runtime.Runtime` named `rt`, created by the trusted host with
-fixed sandbox files/mounts and the same audit sink:
+With a configured restricted Runtime `rt`, trusted shell files, an existing
+private `storageRoot` and the same audit sink, a host can run the following
+sequence. The first exact command writes a file. The second reads it in a
+fresh sandbox.
 
 ```go
-policy := toolgateway.StaticPolicy{
-    ID: "local-tools", Version: "1",
-    Rules: []toolgateway.Rule{{
-        SubjectID: "agent-1", TaskID: "task-1", Resource: "fixed-sandbox",
-        Command: toolgateway.Command{
-            Executable: "/bin/sh", Args: []string{"-c", "printf approved"},
-            WorkingDir: "/", // no host environment inherited
-        },
-        Limits: toolgateway.Limits{
-            Timeout: time.Second,
-            Resources: workload.ResourceSpec{
-                MemoryBytes: 128 << 20, MaxTasks: 128, CPUMilliCores: 500,
+func runExample(ctx context.Context, rt *runtime.Runtime, sink audit.Sink, storageRoot string) (toolgateway.TaskOutput, error) {
+    rule := func(script string, maxAccess workload.WorkspaceAccess) toolgateway.Rule {
+        return toolgateway.Rule{
+            SubjectID: "agent-1", TaskID: "task-1", Resource: "project",
+            MaxWorkspaceAccess: maxAccess,
+            Command: toolgateway.Command{
+                Executable: "/bin/sh", Args: []string{"-c", script}, WorkingDir: "/workspace",
             },
+            Limits: toolgateway.Limits{
+                Timeout: 5 * time.Second,
+                Resources: workload.ResourceSpec{
+                    MemoryBytes: 128 << 20, MaxTasks: 128, CPUMilliCores: 500,
+                },
+            },
+        }
+    }
+    policy := toolgateway.StaticPolicy{
+        ID: "local-tools", Version: "2",
+        WorkspaceRoot: storageRoot, MaxWorkspaceAccess: workload.WorkspaceReadWrite,
+        Rules: []toolgateway.Rule{
+            rule(`printf 'package main\n' > main.go`, workload.WorkspaceReadWrite),
+            rule(`read -r line < main.go && printf '%s\n' "$line"`, workload.WorkspaceReadOnly),
         },
-    }},
+    }
+    g, err := toolgateway.New(rt, policy, sink)
+    if err != nil {
+        return toolgateway.TaskOutput{}, err
+    }
+    b, err := g.BindTask("agent-1", "task-1")
+    if err != nil {
+        return toolgateway.TaskOutput{}, err
+    }
+    for _, r := range policy.Rules {
+        result := g.Execute(ctx, b, toolgateway.ToolRequest{
+            Command: r.Command,
+            Capabilities: []toolgateway.Capability{toolgateway.CommandExecution},
+            WorkspaceAccess: r.MaxWorkspaceAccess,
+        })
+        if result.Outcome != toolgateway.Succeeded {
+            partial, closeErr := g.CancelTask(b)
+            return partial, errors.Join(fmt.Errorf("command failed: %s", result.Reason), closeErr)
+        }
+    }
+    return g.CloseTask(b)
 }
-gateway, err := toolgateway.New(rt, policy, sink)
-// Handle err before proceeding. Only trusted ingress calls BindTask.
-binding, err := gateway.BindTask("agent-1", "task-1")
-// Handle err before accepting requests on this binding.
-result := gateway.Execute(ctx, binding, toolgateway.ToolRequest{
-    Command: policy.Rules[0].Command,
-    Capabilities: []toolgateway.Capability{toolgateway.CommandExecution},
-})
 ```
 
 The host supplies a non-nil audit sink. The Gateway and Runtime constructors
@@ -122,7 +196,11 @@ request/task/subject IDs when resolved, action, safe logical resource, policy
 ID/version, decision, bounded reason and outcome. Unresolved identity fields
 are omitted, never fabricated. Every call gets a fresh request ID. Denials omit
 `workload_id`. Use the same sink for Runtime and Gateway to join startup,
-exit and cleanup events through `workload_id`.
+exit and cleanup events through `workload_id`. The Gateway records the logical
+`workspace_id`, `workspace_source`, `requested_access` and `granted_access`.
+Omission and malformed access are logged as `default` and `invalid`. Denials
+carry no grant. An allowed read-only command can still exit nonzero with
+`command_failed`. The Gateway does not infer file operations from shell text.
 
 `tool_decision` records the authorization reason. `tool_execution` links the
 request to the Workload at the handoff to Runtime. Only `workload_started`
@@ -143,6 +221,10 @@ an over-limit policy before admission, denied a changed argument with no
 Workload and ran the approved shell command twice with separate lifecycles.
 These results cover the fixed shell profile and static authorization.
 
+On 2026-12-19 both tests passed again along with the [3C host
+tests](PHASE_3C.md#host-verification). The new tests exercise concurrent
+modes, persistence, cancellation and directory replacement.
+
 Tests exercise the public binding/evaluation/execution entry points with fake
 execution dependencies, and exercise the real Runtime's restricted-mode
 rejection without a sandbox. They check exact constraints, mutation isolation,
@@ -155,7 +237,7 @@ go test -race ./internal/toolgateway ./internal/runtime ./internal/audit
 
 # After completing the sandbox setup in the README
 systemd-run --user --scope -p Delegate=yes -- sh scripts/test-integration.sh \
-  -run '^(TestSandboxRestrictedIntentIntegration|TestGatewaySandboxIntegration)$'
+  -run '^(TestSandboxRestrictedIntentIntegration|TestSandboxWorkspaceIntegration|TestGatewaySandboxIntegration|TestGatewayWorkspaceIntegration)$' -timeout=120s
 ```
 
 The [integration script](../scripts/test-integration.sh) checks that the
@@ -167,5 +249,4 @@ the AppArmor profile's default rootfs location directly under `/tmp`.
 Ordinary test runs without both integration variables skip the host tests.
 Providing only one variable fails. Skips do not establish sandbox acceptance.
 
-Per-request workspace permissions, trusted review, temporary grants and the
-unified Policy Engine remain future work.
+Trusted review, temporary grants and the unified Policy Engine remain future work.

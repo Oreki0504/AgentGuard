@@ -13,6 +13,21 @@ import (
 
 const oPath = 0x200000
 
+// PinDirectory retains the operator's directory identity across launches.
+// The caller owns the returned file and must close it after the last launch.
+func PinDirectory(name string) (*os.File, error) {
+	return openSource(name, true)
+}
+
+// CheckDirectory verifies the current binding without transferring ownership.
+func CheckDirectory(pin *os.File) error {
+	current, err := reopenVerifiedDirectory(pin.Name(), pin)
+	if err != nil {
+		return err
+	}
+	return current.Close()
+}
+
 // openSource pins every path component with openat and rejects symlinks. A
 // later rename cannot redirect a previously authorized source to another file.
 func openSource(name string, directory bool) (*os.File, error) {
@@ -59,6 +74,23 @@ type Session struct {
 // Prepare takes ownership of bootstrap on success and failure. The trusted
 // Runtime pins this handle from BootstrapPath before calling Prepare.
 func Prepare(c Config, bootstrap *os.File) (*Session, error) {
+	return prepare(c, bootstrap, nil)
+}
+
+// PrepareWithWorkspace also checks the one task directory against its
+// long-lived pin. The session owns its own verified handle, never the pin.
+// A task cannot inherit other directory mappings from the legacy profile.
+func PrepareWithWorkspace(c Config, bootstrap, pin *os.File) (*Session, error) {
+	if pin == nil || len(c.Mounts) != 1 || c.Mounts[0].Target != "/workspace" || c.Mounts[0].Source != pin.Name() {
+		if bootstrap != nil {
+			bootstrap.Close()
+		}
+		return nil, fmt.Errorf("expected a single pinned workspace")
+	}
+	return prepare(c, bootstrap, pin)
+}
+
+func prepare(c Config, bootstrap, pin *os.File) (*Session, error) {
 	s := &Session{bootstrap: bootstrap}
 	ok := false
 	defer func() {
@@ -96,7 +128,14 @@ func Prepare(c Config, bootstrap *os.File) (*Session, error) {
 		s.sources = append(s.sources, source)
 	}
 	for _, m := range c.Mounts {
-		source, err := openSource(m.Source, true)
+		var source *os.File
+		if pin != nil {
+			// Check the exact descriptor passed to the Launcher. A path
+			// check followed by another open would allow replacement.
+			source, err = reopenVerifiedDirectory(m.Source, pin)
+		} else {
+			source, err = openSource(m.Source, true)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("open approved directory: %w", err)
 		}

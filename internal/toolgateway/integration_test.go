@@ -42,7 +42,7 @@ func TestGatewaySandboxIntegration(t *testing.T) {
 		rejected.Reason != agruntime.ReasonRejectedBaseline || rejected.Detail != "memory" || len(c.events) != 0 {
 		t.Fatalf("expected configuration rejection before admission, got %v, events=%v", err, c.events)
 	}
-	g, err := New(rt, testPolicy(), c)
+	g, err := New(rt, managedTestPolicy(t), c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,6 +50,7 @@ func TestGatewaySandboxIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer g.CloseTask(binding)
 	denied := testRequest()
 	denied.Command.Args[1] = "printf denied"
 	result := g.Execute(context.Background(), binding, denied)

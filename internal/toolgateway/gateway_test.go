@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -19,6 +20,16 @@ import (
 func testRequest() ToolRequest {
 	return ToolRequest{Command: Command{Executable: "/bin/sh", Args: []string{"-c", "printf approved"},
 		WorkingDir: "/", Env: []string{"B=2", "A=1"}}, Capabilities: []Capability{CommandExecution}}
+}
+
+func managedTestPolicy(t *testing.T) StaticPolicy {
+	t.Helper()
+	p := testPolicy()
+	p.WorkspaceRoot = t.TempDir()
+	if err := os.Chmod(p.WorkspaceRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func testPolicy() StaticPolicy {
@@ -52,22 +63,29 @@ func complete(t *testing.T, w *workload.Workload, failed bool) {
 	}
 }
 
+func bindTestTask(t *testing.T, g *Gateway, subject, taskID string) Binding {
+	t.Helper()
+	b, err := g.BindTask(subject, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = g.CloseTask(b) })
+	return b
+}
+
 func fixture(t *testing.T) (*Gateway, Binding, *collector, *int) {
 	t.Helper()
 	calls := new(int)
 	c := &collector{}
-	g, err := newGateway(func(_ context.Context, w *workload.Workload) (runner.Result, error) {
+	g, err := newGateway(func(_ context.Context, w *workload.Workload, _ *agruntime.Workspace) (runner.Result, error) {
 		*calls++
 		complete(t, w, false)
 		return runner.Result{ExitCode: 0, GuestExited: true, Stdout: "approved"}, nil
-	}, testPolicy(), c)
+	}, managedTestPolicy(t), c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := g.BindTask("agent-1", "task-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	binding := bindTestTask(t, g, "agent-1", "task-1")
 	return g, binding, c, calls
 }
 
@@ -113,7 +131,7 @@ func TestAllowPreservesSnapshotAndCorrelatesSeparateRequests(t *testing.T) {
 	g, b, c, _ := fixture(t)
 	req := testRequest()
 	var specs []workload.Spec
-	g.run = func(_ context.Context, w *workload.Workload) (runner.Result, error) {
+	g.run = func(_ context.Context, w *workload.Workload, _ *agruntime.Workspace) (runner.Result, error) {
 		specs = append(specs, w.Spec())
 		complete(t, w, false)
 		return runner.Result{GuestExited: true}, nil
@@ -136,7 +154,7 @@ func TestAllowPreservesSnapshotAndCorrelatesSeparateRequests(t *testing.T) {
 	}
 	want := workload.Spec{Command: "/bin/sh", Args: []string{"-c", "printf approved"}, WorkingDir: "/", Env: []string{"A=1", "B=2"},
 		Timeout: time.Second, Resources: testPolicy().Rules[0].Limits.Resources,
-		Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted}}
+		Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted, Workspace: workload.WorkspaceNone, WorkspaceID: c.events[0].WorkspaceID}}
 	for _, spec := range specs {
 		if !reflect.DeepEqual(spec, want) {
 			t.Fatalf("spec=%+v want=%+v", spec, want)
@@ -180,10 +198,7 @@ func TestBindingsCannotBeClaimedOrReassigned(t *testing.T) {
 			t.Fatal("invented identity in unresolved audit", event)
 		}
 	}
-	boundOther, err := g.BindTask("agent-2", "task-2")
-	if err != nil {
-		t.Fatal(err)
-	}
+	boundOther := bindTestTask(t, g, "agent-2", "task-2")
 	if got := g.Execute(context.Background(), boundOther, testRequest()); got.Decision != Deny || got.Reason != "no_matching_rule" || *calls != 0 {
 		t.Fatal(got)
 	}
@@ -244,7 +259,9 @@ func TestValidationAndExactStaticRules(t *testing.T) {
 }
 
 func TestPolicyConfigurationIsValidatedAndCopied(t *testing.T) {
-	run := func(context.Context, *workload.Workload) (runner.Result, error) { return runner.Result{}, nil }
+	run := func(context.Context, *workload.Workload, *agruntime.Workspace) (runner.Result, error) {
+		return runner.Result{}, nil
+	}
 	for name, mutate := range map[string]func(*StaticPolicy){
 		"missing id":            func(p *StaticPolicy) { p.ID = "" },
 		"missing version":       func(p *StaticPolicy) { p.Version = "" },
@@ -280,23 +297,23 @@ func TestPolicyConfigurationIsValidatedAndCopied(t *testing.T) {
 			t.Fatalf("accepted nil audit sink of type %T", sink)
 		}
 	}
-	p := testPolicy()
+	p := managedTestPolicy(t)
 	g, err := newGateway(run, p, &collector{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := g.BindTask("agent-1", "task-1")
+	b := bindTestTask(t, g, "agent-1", "task-1")
 	p.Rules[0].Command.Args[1] = "changed"
 	p.Rules[0].Command.Env[0] = "CHANGED=1"
 	p.Rules[0].Limits.Timeout = 0
 	if got := g.Evaluate(b, testRequest()); got.Decision != Allow {
 		t.Fatal("original policy slices remained mutable", got)
 	}
-	g, err = newGateway(run, StaticPolicy{ID: "deny-all", Version: "1"}, &collector{})
+	g, err = newGateway(run, StaticPolicy{ID: "deny-all", Version: "1", WorkspaceRoot: p.WorkspaceRoot}, &collector{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ = g.BindTask("agent-1", "task-1")
+	b = bindTestTask(t, g, "agent-1", "task-1")
 	if got := g.Execute(context.Background(), b, testRequest()); got.Decision != Deny || got.WorkloadID != "" {
 		t.Fatal(got)
 	}
@@ -349,12 +366,12 @@ func TestExecutionResultsAndAuditRedaction(t *testing.T) {
 		{"retained", runner.Result{ResourcesRetained: true}, nil, true, CleanupFailed, "", "cleanup_failed=false,resources_retained=true"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := testPolicy()
+			p := managedTestPolicy(t)
 			p.Rules[0].Command.Args[1] = "SECRET-argument"
 			p.Rules[0].Command.Env = []string{"TOKEN=SECRET-env"}
 			c := &collector{}
 			calls := 0
-			g, err := newGateway(func(_ context.Context, w *workload.Workload) (runner.Result, error) {
+			g, err := newGateway(func(_ context.Context, w *workload.Workload, _ *agruntime.Workspace) (runner.Result, error) {
 				calls++
 				complete(t, w, tc.failed)
 				run := tc.run
@@ -364,7 +381,7 @@ func TestExecutionResultsAndAuditRedaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, _ := g.BindTask("agent-1", "task-1")
+			b := bindTestTask(t, g, "agent-1", "task-1")
 			req := ToolRequest{Command: p.Rules[0].Command, Capabilities: []Capability{CommandExecution}, Activity: "SECRET-activity"}
 			got := g.Execute(context.Background(), b, req)
 			reason := tc.wantReason
@@ -406,7 +423,7 @@ func TestNewRejectsUnavailableSandboxBeforeServingRequests(t *testing.T) {
 }
 
 func TestPolicyReservesEachTaskForOneSubject(t *testing.T) {
-	p := testPolicy()
+	p := managedTestPolicy(t)
 	second := p.Rules[0]
 	second.Command.Args = []string{"-c", "printf second"}
 	second.SubjectID = "agent-2"
@@ -419,7 +436,7 @@ func TestPolicyReservesEachTaskForOneSubject(t *testing.T) {
 	}
 
 	p.Rules[1].SubjectID = "agent-1"
-	g, err := newGateway(func(context.Context, *workload.Workload) (runner.Result, error) {
+	g, err := newGateway(func(context.Context, *workload.Workload, *agruntime.Workspace) (runner.Result, error) {
 		t.Fatal("binding or evaluation reached Runtime")
 		return runner.Result{}, nil
 	}, p, &collector{})
@@ -429,10 +446,7 @@ func TestPolicyReservesEachTaskForOneSubject(t *testing.T) {
 	if _, err := g.BindTask("agent-2", "task-1"); err == nil {
 		t.Fatal("first caller claimed another subject's configured task")
 	}
-	b, err := g.BindTask("agent-1", "task-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := bindTestTask(t, g, "agent-1", "task-1")
 	for _, rule := range p.Rules {
 		req := ToolRequest{Command: rule.Command, Capabilities: []Capability{CommandExecution}}
 		if got := g.Evaluate(b, req); got.Decision != Allow {
@@ -495,7 +509,7 @@ func TestCancellationAfterDecisionPreventsCreation(t *testing.T) {
 
 func TestConcurrentTaskRequestsHaveDistinctIdentities(t *testing.T) {
 	g, b, c, _ := fixture(t)
-	g.run = func(_ context.Context, w *workload.Workload) (runner.Result, error) {
+	g.run = func(_ context.Context, w *workload.Workload, _ *agruntime.Workspace) (runner.Result, error) {
 		complete(t, w, false)
 		return runner.Result{GuestExited: true}, nil
 	}

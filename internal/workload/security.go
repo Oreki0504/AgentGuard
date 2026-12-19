@@ -11,19 +11,46 @@ const (
 	IsolationRestricted Isolation = "restricted"
 )
 
-// SecuritySpec carries platform-neutral security intent. It cannot select host
-// paths, kernel controls or an unsafe execution mode. The zero value preserves
-// the trusted Runtime configuration for existing callers; new sandbox callers
-// should explicitly request IsolationRestricted.
+// WorkspaceAccess describes access to the task's files. None still permits a
+// private, temporary working directory. An empty value is legacy configuration.
+type WorkspaceAccess string
+
+const (
+	WorkspaceNone      WorkspaceAccess = "none"
+	WorkspaceReadOnly  WorkspaceAccess = "read_only"
+	WorkspaceReadWrite WorkspaceAccess = "read_write"
+)
+
+func (a WorkspaceAccess) Valid() bool {
+	return a == WorkspaceNone || a == WorkspaceReadOnly || a == WorkspaceReadWrite
+}
+
+// SecuritySpec carries platform-neutral security intent. WorkspaceID is an
+// opaque logical identifier. A separate trusted binding resolves the source.
+// The zero value preserves the operator configuration for legacy callers.
 type SecuritySpec struct {
-	Isolation Isolation
+	Isolation   Isolation
+	Workspace   WorkspaceAccess
+	WorkspaceID string
 }
 
 func (s SecuritySpec) Validate() error {
 	switch s.Isolation {
 	case "", IsolationRestricted:
-		return nil
 	default:
 		return fmt.Errorf("unsupported security isolation %q", s.Isolation)
 	}
+	if s.Workspace == "" && s.WorkspaceID == "" {
+		return nil
+	}
+	if s.Isolation != IsolationRestricted || !s.Workspace.Valid() || s.WorkspaceID == "" || len(s.WorkspaceID) > 128 {
+		return fmt.Errorf("workspace requires restricted isolation, a valid access mode and a logical ID")
+	}
+	for _, c := range s.WorkspaceID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '_' || c == '.' || c == ':') {
+			return fmt.Errorf("invalid workspace ID")
+		}
+	}
+	return nil
 }

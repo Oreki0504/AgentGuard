@@ -28,6 +28,38 @@ func TestSessionCloseAfterCanceledNextAtEOF(t *testing.T) {
 	}
 }
 
+func TestWorkspacePinOutlivesSession(t *testing.T) {
+	pin, err := PinDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	cfg := testConfig(t)
+	cfg.Mounts = []BindMount{{Source: pin.Name(), Target: "/workspace", ReadOnly: true}}
+	for _, alias := range []bool{false, true} {
+		if alias {
+			cfg.Mounts = append(cfg.Mounts, BindMount{Source: pin.Name(), Target: "/scratch"})
+		}
+		bootstrap, err := os.Open("/usr/bin/dash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := PrepareWithWorkspace(cfg, bootstrap, pin)
+		if session != nil {
+			session.Close()
+		}
+		if (err != nil) != alias {
+			t.Fatalf("alias=%t err=%v", alias, err)
+		}
+		if _, err := bootstrap.Stat(); err == nil {
+			t.Fatal("session retained the bootstrap")
+		}
+		if err := CheckDirectory(pin); err != nil {
+			t.Fatal("session consumed the task pin", err)
+		}
+	}
+}
+
 func TestSessionOwnsBootstrapAndChildDescriptors(t *testing.T) {
 	for _, mode := range []string{"started", "not-started", "invalid-config", "source-failure"} {
 		t.Run(mode, func(t *testing.T) {

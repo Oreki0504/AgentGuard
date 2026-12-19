@@ -8,11 +8,8 @@ import (
 	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
 
-// mapSecurity resolves intent before admission or resource allocation. The
-// Linux backend has one fixed restricted implementation: the trusted launcher
-// and Bootstrap chain, with namespaces, private rootfs, AppArmor, capability
-// removal, no_new_privs and seccomp. No request can turn individual protections
-// off, and mapping never changes trusted file/mount exposures.
+// mapSecurity resolves the isolation backend before admission or resource
+// allocation. Task workspaces are mapped on a private copy of this profile.
 func (r *Runtime) mapSecurity(intent workload.SecuritySpec) (*SandboxConfig, error) {
 	if err := intent.Validate(); err != nil {
 		return nil, &RejectedError{Reason: ReasonRejectedSecurity, Detail: "isolation", Err: err}
@@ -38,6 +35,16 @@ func (r *Runtime) CheckSandboxSpecs(specs []workload.Spec) error {
 // CheckSandboxSpecsForID checks a caller's known ID format. The sample must
 // encode to at least as many JSON bytes as any ID the caller will generate.
 func (r *Runtime) CheckSandboxSpecsForID(specs []workload.Spec, sampleID string) error {
+	return r.checkSpecsForID(specs, sampleID, false, nil)
+}
+
+// CheckWorkspaceSpecsForID checks the exact task launch mapping, including
+// the encoded mount path. With nil ws only pre-binding none specs are valid.
+func (r *Runtime) CheckWorkspaceSpecsForID(specs []workload.Spec, sampleID string, ws *Workspace) error {
+	return r.checkSpecsForID(specs, sampleID, true, ws)
+}
+
+func (r *Runtime) checkSpecsForID(specs []workload.Spec, sampleID string, task bool, ws *Workspace) error {
 	sandbox, err := r.mapSecurity(workload.SecuritySpec{Isolation: workload.IsolationRestricted})
 	if err != nil {
 		return err
@@ -59,7 +66,16 @@ func (r *Runtime) CheckSandboxSpecsForID(specs []workload.Spec, sampleID string)
 		if err != nil {
 			return fmt.Errorf("spec %d: %w", i, err)
 		}
-		cfg := sandbox.launchConfig(sampleID, spec, lifecycle, validationRootfs(sandbox.RootfsBase))
+		profile := sandbox
+		if task {
+			profile, err = sandbox.forWorkspace(spec.Security, ws)
+			if err != nil {
+				return fmt.Errorf("spec %d: %w", i, err)
+			}
+		} else if spec.Security.Workspace != "" {
+			return rejectWorkspace(fmt.Errorf("spec %d requires task workspace preflight", i))
+		}
+		cfg := profile.launchConfig(sampleID, spec, lifecycle, validationRootfs(profile.RootfsBase))
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("spec %d: %w", i, err)
 		}

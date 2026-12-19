@@ -569,6 +569,15 @@ while exposed; pinning a source prevents path replacement, not changes to its
 contents. Another privileged/trusted host process retaining namespace FDs is
 outside the Runtime's resource ownership model.
 
+For [Tool Gateway tasks](TOOL_GATEWAY.md), the trusted host controls storage
+and attachment selection. It must protect the parent paths and keep approved tools,
+configuration and secrets outside writable projects, including aliases and
+hard links. Gateway runs exclude legacy directory mappings. The only possible
+host directory mount is the bound workspace. A read-only task view can see
+changes made by other authorized writers. A writable attachment edits the
+selected project in place. A task ID cannot be reused after closure on the
+same Gateway. Retained managed files remain untrusted input for the owner.
+
 Phase 2C adds a fixed Bootstrap Cx transition, exact enforce/no-stacking checks,
 five zero capability sets at the Guest boundary, readonly executable mounts,
 descriptor checks, `no_new_privs` and an amd64 default-deny seccomp allowlist.
@@ -602,8 +611,11 @@ Resource exhaustion is bounded per run by mandatory memory (with group OOM
 kill and no swap), task and CPU limits, and AgentGuard refuses to run on hosts
 below its minimum. Admission based on current headroom is best effort:
 concurrent runs can race, so the delegated root's own limits must cap the
-aggregate. A workload that consumes its scratch directory's disk space is not
-yet bounded.
+aggregate. Gateway scratch uses a fresh size-limited tmpfs. Managed task
+output survives close until owner cleanup. Managed storage, writable
+attachments and operator-provided CLI scratch have no AgentGuard disk quota.
+The operator must provide sufficient storage, monitor usage and arrange
+cleanup. Running out of space can prevent binding or leave partial output.
 
 ---
 

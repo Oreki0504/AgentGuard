@@ -138,6 +138,16 @@ func (r *Runtime) Run(
 	ctx context.Context,
 	w *workload.Workload,
 ) (runner.Result, error) {
+	return r.run(ctx, w, false, nil)
+}
+
+// RunWithWorkspace binds a Gateway request to its trusted workspace. The
+// caller retains the pin until the request and all its cleanup have finished.
+func (r *Runtime) RunWithWorkspace(ctx context.Context, w *workload.Workload, ws *Workspace) (runner.Result, error) {
+	return r.run(ctx, w, true, ws)
+}
+
+func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *Workspace) (runner.Result, error) {
 	if w == nil {
 		return runner.Result{}, fmt.Errorf("workload must not be nil")
 	}
@@ -155,6 +165,14 @@ func (r *Runtime) Run(
 	}
 	r.record(audit.EventWorkloadValidating, w.ID(), 0, "")
 	sandbox, err := r.mapSecurity(spec.Security)
+	if err == nil {
+		switch {
+		case task && ws != nil:
+			sandbox, err = sandbox.forWorkspace(spec.Security, ws)
+		case task || spec.Security.Workspace != "":
+			err = rejectWorkspace(fmt.Errorf("task execution requires a bound workspace"))
+		}
+	}
 	if err == nil {
 		err = r.guard.admit(spec)
 	}
@@ -217,7 +235,11 @@ func (r *Runtime) Run(
 				if rootfs, err = allocateRootfs(sandbox.RootfsBase); err == nil {
 					// Prepare owns the pinned handle, including on failure.
 					launch.Rootfs = rootfs.path
-					session, err = linux.Prepare(launch, bootstrap)
+					if task && spec.Security.Workspace != workload.WorkspaceNone {
+						session, err = linux.PrepareWithWorkspace(launch, bootstrap, ws.dir)
+					} else {
+						session, err = linux.Prepare(launch, bootstrap)
+					}
 				} else {
 					bootstrap.Close()
 				}

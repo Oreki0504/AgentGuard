@@ -307,6 +307,14 @@ Sandbox Runtime
 
 The Tool Gateway must not contain Linux isolation logic.
 
+In the [3C implementation](TOOL_GATEWAY.md), task bindings outlive individual
+Workloads. The host verifies identity and provisions a managed directory or
+selects an attachment. The Gateway intersects operator, rule and binding
+limits. `SecuritySpec` carries a logical workspace ID and the granted mode.
+Runtime receives the trusted directory handle separately and verifies its
+identity before use. Each launch has its own mount list. Closing seals task
+admission and waits for cleanup before releasing the handle.
+
 ---
 
 ## 9. Network Gateway

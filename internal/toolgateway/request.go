@@ -17,9 +17,8 @@ import (
 
 type Capability string
 
-// CommandExecution is the only request capability supported in 3B. It grants
-// neither mount changes nor a network policy; filesystem exposure is fixed by
-// the operator's Runtime configuration.
+// CommandExecution is the only supported capability. Task file access is
+// authorized separately for each exact command.
 const CommandExecution Capability = "command.execute"
 
 type Command struct {
@@ -33,9 +32,10 @@ type Command struct {
 // isolation selector. Activity is an untrusted label, ignored for authorization.
 // Do not mutate request slices concurrently with a Gateway call.
 type ToolRequest struct {
-	Command      Command      `json:"command"`
-	Capabilities []Capability `json:"capabilities"`
-	Activity     string       `json:"activity,omitempty"`
+	Command         Command                  `json:"command"`
+	Capabilities    []Capability             `json:"capabilities"`
+	WorkspaceAccess workload.WorkspaceAccess `json:"workspace_access,omitempty"`
+	Activity        string                   `json:"activity,omitempty"`
 }
 
 // Limits are supplied by trusted static configuration, not by the request.
@@ -90,6 +90,9 @@ func validEnvKey(s string) bool {
 // order is normalized, but command, argument and environment bytes are not
 // rewritten. Both policy matching and spec construction use this exact copy.
 func snapshot(req ToolRequest) (ToolRequest, error) {
+	if req.WorkspaceAccess != "" && !req.WorkspaceAccess.Valid() {
+		return ToolRequest{}, fmt.Errorf("unsupported workspace access")
+	}
 	c := req.Command
 	if !cleanPath(c.Executable) || c.Executable == "/" || !cleanPath(c.WorkingDir) ||
 		len(c.Args) > maxEntries || len(c.Env) > maxEntries || len(req.Activity) > 128 ||
