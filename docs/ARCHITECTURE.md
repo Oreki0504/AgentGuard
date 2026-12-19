@@ -315,6 +315,26 @@ Runtime receives the trusted directory handle separately and verifies its
 identity before use. Each launch has its own mount list. Closing seals task
 admission and waits for cleanup before releasing the handle.
 
+### Planned task-scoped execution
+
+In [3D](ROADMAP.md#phase-3d--task-scoped-shell-execution), the trusted host
+selects one mode when it binds the task. Existing tasks keep exact command
+matching. A separate rule can enable a restricted shell for a managed task.
+The binding fixes the owner, policy version, workspace and permitted limits.
+An unmatched exact command always ends in `DENY`.
+
+The Agent supplies a script and an optional workspace access mode. The
+Gateway constructs the invocation using the configured shell, guest working
+directory and environment. It checks each request against the binding and
+policy, then validates the final spec before allocating a Workload. Only
+`ALLOW` can reach restricted execution. The caller cannot widen the binding.
+
+In 3E the Gateway owns the task deadline, call count and admission slot.
+Runtime continues to enforce per-Workload limits. The host provides bounded
+storage and the offline tools. The 3F Pi adapter holds the binding and
+forwards tool calls. Agent planning and model calls stay outside the Tool
+Gateway.
+
 ---
 
 ## 9. Network Gateway

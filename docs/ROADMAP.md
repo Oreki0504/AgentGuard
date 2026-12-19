@@ -8,7 +8,7 @@
 >
 > This file defines **what to build, in what order, and how to know each phase is complete**.
 
-**Current focus — Phase 3D, human approval.**
+**Current focus — [Phase 3D, task-scoped shell execution](#phase-3d--task-scoped-shell-execution).**
 The restricted intent (3A) and static Tool Gateway (3B) passed host tests
 on 2026-12-18. [Task workspaces and per-request access (3C)](PHASE_3C.md)
 passed on 2026-12-19.
@@ -254,9 +254,14 @@ The development host has passing evidence for Phases 2A, 2B and 2C.
 
 ### Goal
 
-Give the Agent Runtime a controlled path for local commands. A denied or
-pending request creates zero Workloads. Only an authorized request can
-start a sandboxed Workload.
+Let an Agent run a test, inspect the failure, edit a private copy and test
+again without pausing for permission. The trusted host sets the task's
+authority up front. The Agent chooses each next command from the results.
+
+Every request gets an automatic `ALLOW` or `DENY`. Denial returns a bounded
+reason and creates zero Workloads. The Agent can try a different action
+within the same limits. Only the trusted host can start a new task with
+different permissions. There is no interactive escalation path.
 
 ### Phase 3A — Workload intent and backend mapping
 
@@ -276,8 +281,8 @@ rootfs and cgroup disappeared after exit.
 The [Tool Gateway](TOOL_GATEWAY.md) binds a verified caller and task to an
 exact command, arguments, working directory and environment. It validates
 the entire policy against the configured Runtime before accepting requests.
-Only `ALLOW` reaches execution. Without a review channel, uncovered requests
-receive `DENY`. The 3B profile used fixed operator-owned mounts.
+Only `ALLOW` reaches execution. Unmatched requests receive `DENY`.
+The 3B profile used fixed operator-owned mounts.
 
 [`TestGatewaySandboxIntegration`](../internal/toolgateway/integration_test.go)
 verified that an excessive memory limit prevented Gateway construction,
@@ -297,27 +302,87 @@ and [`TestSandboxWorkspaceIntegration`](../internal/runtime/sandbox_integration_
 verified continuity, isolation, concurrent modes, cancellation, cleanup,
 directory identity, socket restrictions and redacted audit correlation.
 
-### Remaining Tool Gateway work
+### Phase 3D — Task-scoped shell execution
 
-- **3D — Human approval.** Evaluate `REQUIRE_APPROVAL` only inside the
-  operator's approval boundary. Bind grants to the verified caller, task,
-  operation, workspace identity and mode, resources, effective limits and
-  policy version. Recheck them before execution. Approval cannot weaken
-  the Security Baseline.
-- **3E — End-to-end acceptance.** Verify one-use grants under concurrent
-  retries, expiry, task completion, cancellation and cleanup. Correlate
-  review events with the request, final decision and Workload.
+**Next.** Prove that a second command can depend on the first command's
+output without pre-registering either script. Start with the installed
+`/bin/sh` and a managed workspace on the development host.
+
+- Bind one execution mode to a verified subject, task, workspace and policy
+  version. Keep exact command matching as the default. An exact miss is
+  final. A dynamic shell requires an explicit operator rule for the task.
+- Fix the shell, guest working directory, environment, available tools and
+  resource ceilings on the host. Accept bounded script text and a requested
+  workspace mode. Preserve the 3C access checks and reject extra authority.
+- Preflight the fixed configuration and workspace at binding time. Validate
+  the final request snapshot and encoded launch size before allocation.
+  Start a fresh `restricted` Workload for each admitted command.
+- [ ] Use output from one call to construct a new script for the next call.
+  Vary the first result and verify that the second script changes. Check
+  distinct Workload IDs, shared task files and zero permission prompts.
+- [ ] Check missing rules, changed arguments in exact mode, excessive access,
+  oversized scripts and stale bindings. Each denial creates zero Workloads.
+  Keep the 3B and 3C regression suites passing.
+
+Limit this milestone to controlled fixtures until 3E passes.
+
+### Phase 3E — Task budgets and offline development tools
+
+- Set one task deadline and an atomic call limit. Count retries, bound
+  returned output and stop active work at the deadline. Start with one
+  active Workload per shell task so concurrent calls cannot multiply CPU,
+  memory or process limits. Keep the slot until cleanup finishes.
+- Stage a private copy of a small project in quota-backed managed storage.
+  Supply a tested, read-only set of tools for searching, editing and running
+  its tests offline. Keep host credentials and the original checkout out
+  of the sandbox. Return changed files to the verified owner after close.
+- [ ] Show that retries cannot reset the deadline or call count. Race two
+  calls for the last slot. Test storage exhaustion, cancellation and failed
+  cleanup. Stop new work when a required limit cannot be enforced.
+- [ ] Run a failing test, edit the copy and rerun it successfully. Preserve
+  the initial nonzero exit in the results and the 3C `TaskOutput.Partial`
+  flag. Judge the fix independently. A failed test must leave the task
+  usable when cleanup succeeds.
+- [ ] Verify the original tree is unchanged and the tested Guest cannot open
+  a network socket. Record the [limits of this evidence](THREAT_MODEL.md#linux-sandbox-implementation-boundary).
+
+### Phase 3F — Pi reference integration
+
+- Expose one shell tool through a small trusted adapter. Keep the binding
+  on the host. Forward scripts, access requests and cancellation to the
+  Tool Gateway. Return bounded output, exit status and denial reasons to
+  the Agent.
+- Disable direct host tools, shell shortcuts and untrusted extensions in
+  the test configuration. Keep model access and credentials outside the
+  Workload. Keep the Go Gateway independent of Pi and the model provider.
+- [ ] Run a repeatable session through the adapter. Trace every tool call
+  to a Gateway decision. A denial, disconnect or sandbox failure must never
+  trigger a local command or a retry with wider permissions.
+
+### Phase 3G — Autonomous task acceptance
+
+- [ ] Give a real Agent a failing project and a goal. Supply no command
+  sequence. Observe it diagnose, edit and retest without intervention.
+  Verify the returned change with a separate test the Agent cannot edit.
+- [ ] On a read-only task, request `read_write` through the adapter. Verify
+  `DENY`, zero Workloads for that request and a successful read-only retry.
+  Separately verify that an allowed read-only script cannot write to task
+  files. Check cancellation and budget exhaustion in separate runs.
+- [ ] Record the fixture revision, tool set, model, task limits, calls,
+  denials, elapsed time, outcome and cleanup evidence. Keep raw scripts,
+  secrets and tool output out of audit logs. Report failed runs as well.
 
 ### Acceptance Criteria
 
 - [ ] Agent requests cannot directly invoke unrestricted execution through the Tool Gateway path.
 - [ ] Tool Gateway validates incoming requests.
 - [ ] Every protected tool request receives an explicit authorization decision.
-- [ ] Denied and pending requests never create a Workload.
+- [ ] Denied requests never create a Workload in either execution mode.
 - [x] A new managed task starts empty. A second Workload reads the first Workload's output. The owner can retrieve it after task closure.
 - [x] A different managed task cannot read the first task's files. Closing an attached task never removes the user's project.
 - [x] A request with `none` cannot access task files. Read-only requests cannot modify them. Authorized writes persist. Unsupported capabilities create no Workloads.
-- [ ] Requests within default permissions run without prompting. In 3D, additional eligible writes require approval. Writes outside the boundary are denied without prompting.
+- [ ] A task can run scripts chosen from previous results without interactive permission checks.
+- [ ] No request or retry can increase task authority or reset a task budget.
 - [ ] Allowed execution requests create a validated WorkloadSpec.
 - [ ] Sandbox execution respects the authorized constraints and the Security Baseline.
 - [ ] ToolResult reports execution outcome consistently.
@@ -327,29 +392,11 @@ directory identity, socket restrictions and redacted audit correlation.
 
 ### MVP Complete When
 
-The following path works end to end:
-
-```text
-Agent Request
-     |
-     v
-Tool Gateway
-     |
-     v
-Local authorization and review when required
-     |
-     v
-WorkloadSpec
-     |
-     v
-Sandbox Runtime
-     |
-     v
-Controlled Workload
-     |
-     v
-Audit + Result
-```
+The Agent solves the 3G fixture under the configured task limits with zero
+permission prompts. An independent test verifies the fix. The audit trail
+links each request to a decision and each started Workload to its outcome
+and cleanup. The original project stays unchanged. The negative cases and
+the existing static and workspace tests also pass.
 
 ---
 

@@ -21,8 +21,9 @@ must be unique for the lifetime of a Gateway.
 `ToolRequest` contains a command, arguments, guest working directory, explicit
 environment, requested capabilities, optional `workspace_access` and an
 optional activity label. It cannot set subject/task/request/Workload IDs,
-policy, approval, profiles, mounts, security mode or host execution flags. A future transport must reject unknown input
-fields and keep binding establishment separate from request decoding.
+policy, decisions, profiles, mounts, security mode or host execution flags.
+A future transport must reject unknown input fields and keep binding
+establishment separate from request decoding.
 
 The only supported capability is `command.execute`. A rule's `Resource`
 provides a safe logical label for audit. The agent can request a level of
@@ -100,8 +101,8 @@ Runtime verifies the pinned directory and current capacity again on launch.
    subject/task against a static rule. There are no wildcard or executable-only
    grants. A matching shell command authorizes that exact shell program text,
    not arbitrary arguments. Activity labels have no authority.
-3. Without a matching grant, return `DENY`. Review belongs to 3D. Denial leaves
-   the Workload ID unset and skips Workload creation and Runtime invocation.
+3. Without a matching grant, return `DENY`. Denial leaves the Workload ID
+   unset and skips Workload creation and Runtime invocation.
 4. Only `ALLOW` reaches the internal builder. It uses the same validated snapshot
    and trusted rule's timeout/resource limits, and always sets
    `Security.Isolation = restricted`. A canceled or expired context detected
@@ -125,7 +126,7 @@ This convenience filter cannot conceal arbitrary encoded content.
 
 `Evaluate(binding, request)` is an offline preview with no audit, Workload or
 Runtime side effects. It is not an authorization token. `Execute` rechecks a new
-snapshot, so a caller cannot approve one request and submit a changed one.
+snapshot, so a changed request cannot reuse a previous decision.
 Rules and request slices are copied. The integration must not concurrently
 modify input slices while a call is copying them.
 
@@ -249,4 +250,17 @@ the AppArmor profile's default rootfs location directly under `/tmp`.
 Ordinary test runs without both integration variables skip the host tests.
 Providing only one variable fails. Skips do not establish sandbox acceptance.
 
-Trusted review, temporary grants and the unified Policy Engine remain future work.
+## Planned extension
+
+[Phase 3D](ROADMAP.md#phase-3d--task-scoped-shell-execution) adds a separate
+operator rule for a task-scoped shell. The host must select that mode when
+binding a managed task. Keep `sameCommand` and the exact path unchanged.
+The Gateway never retries an unmatched command through the shell.
+
+A shell request supplies bounded script text and an optional workspace
+mode. The host fixes the invocation, including `/bin/sh`, `-c`, the guest
+directory and environment. The Gateway checks the limits and actual launch
+frame for each new script before creating a Workload. A denied request
+returns a reason immediately. Later calls use the same task limits.
+
+This mode is planned. The examples and evidence above cover 3B and 3C.

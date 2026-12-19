@@ -617,6 +617,28 @@ attachments and operator-provided CLI scratch have no AgentGuard disk quota.
 The operator must provide sufficient storage, monitor usage and arrange
 cleanup. Running out of space can prevent binding or leave partial output.
 
+### Planned task-scoped shell risks
+
+The [3D shell mode](ROADMAP.md#phase-3d--task-scoped-shell-execution)
+would let an Agent choose arbitrary scripts within a task. Assume scripts,
+project files and command output can be hostile. A script can read all
+exposed data, return it through stdout or destroy writable files. A fresh
+Workload can still run code left in the workspace by a previous call.
+
+- Start with a private, disposable copy containing only inputs the Agent
+  and its model provider may see. Exclude credentials, host control sockets
+  and links to unrelated files. Keep trusted tools and checks outside the
+  writable tree. Treat results as untrusted and never apply them automatically.
+- Require the 3E deadline, call limit, bounded output, serialized execution
+  and storage quota before autonomous trials. Test exhaustion across retries
+  and concurrent submissions. A new Workload must not renew the task budget.
+- Test the Pi integration for direct host tools and local fallback on
+  errors. The host integration remains trusted. Guest socket restrictions
+  cannot control data sent by the host to a model provider.
+
+These are acceptance requirements for the planned mode. The 3C evidence
+covers exact commands only.
+
 ---
 
 ## 10. Security Test Mapping

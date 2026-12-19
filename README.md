@@ -144,7 +144,7 @@ Agent Request
 Tool Gateway
      |
      v
-Static Tool Decision
+Local Tool Decision (ALLOW or DENY)
      |
      v
 WorkloadSpec
@@ -202,7 +202,7 @@ Development is incremental:
 Phase 0   Design Baseline
 Phase 1   Execution Core
 Phase 2   Workload + Linux Sandbox
-Phase 3   Tool Gateway MVP          <- Next up is 3D, human approval
+Phase 3   Tool Gateway MVP          <- Next up is 3D, task-scoped shell execution
 Phase 4   Model Gateway MVP
 Phase 5   Network Gateway MVP
 Phase 6   Unified Policy Engine
@@ -253,7 +253,12 @@ against operator rules and runs each in a fresh restricted sandbox. Managed
 workspaces retain files across commands. Attached projects default to
 read-only. [Phase 3C host tests](docs/PHASE_3C.md#host-verification) passed
 on 2026-12-19 for all three access modes, task isolation and cleanup.
-Human approval is the next milestone.
+
+[Phase 3D](docs/ROADMAP.md#phase-3d--task-scoped-shell-execution) will let
+the trusted host enable a restricted shell for a managed task. The Agent
+can then choose commands based on earlier results. Each request gets an
+automatic decision. A denial ends that request without starting a Workload
+or asking for permission. Existing exact rules keep their current behavior.
 
 Phase 2 acceptance is complete on the tested Linux development host.
 On 2026-12-18 the installed Launcher and [Bootstrap](docs/BOOTSTRAP.md)
