@@ -8,7 +8,9 @@
 >
 > This file defines **what to build, in what order, and how to know each phase is complete**.
 
-Current phase: **Phase 3 — Policy Engine**. Architecture design is in progress.
+**Current focus — Phase 3C, workspace permissions.** The restricted intent
+(3A) and static Tool Gateway (3B) passed their host tests on 2026-12-18.
+Each Gateway uses local decisions until all three MVPs pass acceptance.
 
 ---
 
@@ -207,8 +209,8 @@ The fixed Bootstrap/Launcher policy is implemented. Selected shell/Go,
 descendant, startup-failure and lifecycle checks passed on the development
 Linux host. See [the Bootstrap design](BOOTSTRAP.md) and
 [`sandbox_integration_test.go`](../internal/runtime/sandbox_integration_test.go).
-Backend security is currently selected by trusted Runtime configuration;
-WorkloadSpec security-intent mapping remains separate work.
+Phase 3A verified the mapping from WorkloadSpec to the installed Launcher
+and Bootstrap on the [tested Linux host](TOOL_GATEWAY.md#evidence-and-limits).
 
 #### Scope
 
@@ -236,113 +238,77 @@ Initial capabilities:
 - [x] `no_new_privs` is applied where required.
 - [x] A first seccomp profile is implemented.
 - [x] At least one intentionally forbidden syscall is verified to fail.
-- [ ] WorkloadSpec security intent is translated into backend-specific enforcement without exposing Linux-specific details in the WorkloadSpec contract.
+- [x] Runtime maps the platform-neutral `restricted` intent to the trusted Linux sandbox. `TestSandboxRestrictedIntentIntegration` verified the Guest's protections.
 - [x] Failure to establish required protection prevents Workload startup.
 - [x] AgentGuard never silently falls back to unrestricted host execution.
 
-### Phase 2 Complete When
+### Phase 2 acceptance
 
-All Phase 2A, 2B, and 2C acceptance criteria are satisfied.
-
----
-
-## Phase 3 — Policy Engine
-
-### Goal
-
-Move security decisions out of hard-coded runtime behavior into an explicit policy layer.
-
-### Scope
-
-Implement a minimal Policy Engine capable of:
-
-1. loading policy;
-2. evaluating a request;
-3. returning an explicit decision and constraints.
-
-The first version should remain intentionally small.
-
-### Deliverables
-
-- policy data model;
-- `PolicyQuery`;
-- `PolicyDecision`;
-- policy loader;
-- evaluator;
-- policy tests;
-- WorkloadSpec builder integration.
-
-Example conceptual result:
-
-```text
-ALLOW
-
-timeout = 30s
-memory = 512MiB
-processes = 64
-filesystem = workspace-only
-network = disabled
-```
-
-### Acceptance Criteria
-
-- [ ] Requests without an explicit allow rule are denied.
-- [ ] Policy can allow or deny tool execution.
-- [ ] Policy can produce execution constraints.
-- [ ] Runtime Defaults can be overridden only where allowed.
-- [ ] Security Baseline requirements cannot be weakened by ordinary policy.
-- [ ] Policy constraints are preserved when building WorkloadSpec.
-- [ ] Conflicting or invalid policy fails predictably.
-- [ ] Policy Engine contains no Linux-specific enforcement logic.
-- [ ] Policy evaluation is covered by unit tests.
-- [ ] Policy-to-WorkloadSpec translation is covered by tests.
+The development host has passing evidence for Phases 2A, 2B and 2C.
 
 ---
 
-## Phase 4 — Tool Gateway
+## Phase 3 — Tool Gateway MVP
 
 ### Goal
 
-Create the first complete AgentGuard enforcement path.
+Give the Agent Runtime a controlled path for local commands. A denied or
+pending request creates zero Workloads. Only an authorized request can
+start a sandboxed Workload.
 
-This phase completes the **initial MVP**.
+### Phase 3A — Workload intent and backend mapping
 
-### Scope
+Runtime maps `Spec.Security.Isolation = restricted` to the existing Linux
+Launcher and Bootstrap. It rejects unknown intents and refuses restricted
+execution without a sandbox before admission or allocation. Empty intent
+preserves the trusted configuration for legacy callers. Only the operator
+CLI exposes `--unsafe-direct`.
 
-Add a Tool Gateway between the Agent Runtime and execution capabilities.
+[`TestSandboxRestrictedIntentIntegration`](../internal/runtime/sandbox_integration_test.go)
+observed five empty capability sets, `NoNewPrivs=1`, `Seccomp=2` and an
+enforced AppArmor workload profile. The test verified that the Workload's
+rootfs and cgroup disappeared after exit.
 
-Initial focus:
+### Phase 3B — Static authorization and execution
 
-- shell / command execution;
-- request validation;
-- policy evaluation;
-- WorkloadSpec construction;
-- Sandbox Runtime invocation;
-- structured results;
-- correlated audit events.
+The [Tool Gateway](TOOL_GATEWAY.md) binds a verified caller and task to an
+exact command, arguments, working directory and environment. It validates
+the entire policy against the configured Runtime before accepting requests.
+Only `ALLOW` reaches execution. Without a review channel, uncovered requests
+receive `DENY`. The sandbox uses fixed operator-owned mounts.
 
-### Deliverables
+[`TestGatewaySandboxIntegration`](../internal/toolgateway/integration_test.go)
+verified that an excessive memory limit prevented Gateway construction,
+a denied command created no Workload and two allowed commands completed
+with distinct Workload IDs and correlated cleanup events.
 
-- `ToolRequest` / `ToolResult`;
-- Tool Gateway;
-- integration with Policy Engine;
-- integration with Sandbox Runtime;
-- request / Workload correlation;
-- structured Audit events;
-- end-to-end tests.
+### Remaining Tool Gateway work
+
+- **3C — Workspace permissions.** Enforce read-only and writable access per
+  request. Verify that a program given read-only access cannot write to the
+  host workspace. Reject unsupported capabilities and test default network
+  restrictions.
+- **3D — Human approval.** Evaluate `REQUIRE_APPROVAL` only inside the
+  operator's approval boundary. Bind grants to the verified caller, task,
+  operation, resources, effective limits and policy version. Recheck them
+  before execution. Approval cannot weaken the Security Baseline.
+- **3E — End-to-end acceptance.** Verify one-use grants under concurrent
+  retries, expiry, task completion, cancellation and cleanup. Correlate
+  review events with the request, final decision and Workload.
 
 ### Acceptance Criteria
 
 - [ ] Agent requests cannot directly invoke unrestricted execution through the Tool Gateway path.
 - [ ] Tool Gateway validates incoming requests.
-- [ ] Every protected tool request receives an explicit PolicyDecision.
-- [ ] Denied requests never create a Workload.
+- [ ] Every protected tool request receives an explicit authorization decision.
+- [ ] Denied and pending requests never create a Workload.
+- [ ] Default reads succeed without a prompt. Eligible writes require approval. Writes outside the boundary are denied without prompting.
 - [ ] Allowed execution requests create a validated WorkloadSpec.
-- [ ] Sandbox execution respects PolicyDecision constraints and the Security Baseline.
+- [ ] Sandbox execution respects the authorized constraints and the Security Baseline.
 - [ ] ToolResult reports execution outcome consistently.
 - [ ] Important allow, deny, execution, timeout, and cleanup events are correlated.
 - [ ] Audit output avoids leaking sensitive data.
-- [ ] End-to-end tests cover both allowed and denied requests.
+- [x] End-to-end tests cover allowed and denied static command requests under the fixed sandbox profile (3B).
 
 ### MVP Complete When
 
@@ -355,7 +321,7 @@ Agent Request
 Tool Gateway
      |
      v
-Policy Engine
+Local authorization and review when required
      |
      v
 WorkloadSpec
@@ -372,7 +338,48 @@ Audit + Result
 
 ---
 
-## Phase 5 — Network Gateway
+## Phase 4 — Model Gateway MVP
+
+### Goal
+
+Mediate Agent access to LLM providers through AgentGuard policy and auditing.
+
+### Scope
+
+Initial capabilities may include:
+
+- provider allowlists;
+- model allowlists;
+- provider-owned credentials;
+- request limits;
+- token limits;
+- basic secret detection;
+- usage auditing;
+- optional provider routing.
+
+### Deliverables
+
+- Model Gateway;
+- model request/response abstraction;
+- provider adapter interface;
+- policy integration;
+- credential isolation;
+- audit events;
+- tests.
+
+### Acceptance Criteria
+
+- [ ] Agent code does not need direct access to provider credentials.
+- [ ] Unauthorized models/providers are denied.
+- [ ] Allowed models/providers can be accessed through the Gateway.
+- [ ] Request limits are enforced.
+- [ ] Sensitive provider credentials are not exposed to Workloads.
+- [ ] Model requests produce structured, correlated audit events.
+- [ ] Policy failure defaults to deny.
+
+---
+
+## Phase 5 — Network Gateway MVP
 
 ### Goal
 
@@ -419,44 +426,59 @@ The exact mechanism may use a proxy, network namespaces, or a combination determ
 
 ---
 
-## Phase 6 — Model Gateway
+## Phase 6 — Unified Policy Engine
 
 ### Goal
 
-Mediate Agent access to LLM providers through AgentGuard policy and auditing.
+After the Tool, Model and Network MVPs pass acceptance, unify their common
+authorization rules. Keep enforcement in each Gateway. Replay sanitized
+decisions and constraints from each MVP before switching over.
 
 ### Scope
 
-Initial capabilities may include:
+Implement a minimal Policy Engine capable of:
 
-- provider allowlists;
-- model allowlists;
-- provider-owned credentials;
-- request limits;
-- token limits;
-- basic secret detection;
-- usage auditing;
-- optional provider routing.
+1. loading policy;
+2. evaluating a request;
+3. returning an explicit decision and constraints.
+
+The first version should remain intentionally small.
 
 ### Deliverables
 
-- Model Gateway;
-- model request/response abstraction;
-- provider adapter interface;
-- policy integration;
-- credential isolation;
-- audit events;
-- tests.
+- policy data model;
+- `PolicyQuery`;
+- `PolicyDecision`;
+- policy loader;
+- evaluator;
+- policy tests;
+- WorkloadSpec builder integration.
+
+Example conceptual result:
+
+```text
+ALLOW
+
+timeout = 30s
+memory = 512MiB
+processes = 64
+filesystem = workspace-only
+network = disabled
+```
 
 ### Acceptance Criteria
 
-- [ ] Agent code does not need direct access to provider credentials.
-- [ ] Unauthorized models/providers are denied.
-- [ ] Allowed models/providers can be accessed through the Gateway.
-- [ ] Request limits are enforced.
-- [ ] Sensitive provider credentials are not exposed to Workloads.
-- [ ] Model requests produce structured, correlated audit events.
-- [ ] Policy failure defaults to deny.
+- [ ] Requests without an explicit allow rule are denied.
+- [ ] Policy can allow or deny tool execution.
+- [ ] Policy can produce execution constraints.
+- [ ] Runtime Defaults can be overridden only where allowed.
+- [ ] Security Baseline requirements cannot be weakened by ordinary policy.
+- [ ] Policy constraints are preserved when building WorkloadSpec.
+- [ ] Conflicting or invalid policy fails predictably.
+- [ ] Policy Engine contains no Linux-specific enforcement logic.
+- [ ] Policy evaluation is covered by unit tests.
+- [ ] Policy-to-WorkloadSpec translation is covered by tests.
+- [ ] All three Gateway acceptance suites pass with the shared evaluator.
 
 ---
 

@@ -9,7 +9,9 @@ import (
 
 // SandboxConfig is trusted operator configuration, not Workload input. A nil
 // Sandbox selects the existing direct execution mode, explicitly at Runtime
-// construction. Sandbox errors never fall back to direct execution.
+// construction, only for legacy Specs with empty security intent. An explicit
+// restricted intent requires a Sandbox. Sandbox errors never fall back to
+// direct execution.
 type SandboxConfig struct {
 	Launcher       string
 	RootfsBase     string
@@ -22,14 +24,14 @@ func validateLauncher(name string) error {
 	return linux.ValidateTrustedExecutable(name)
 }
 
-func (s SandboxConfig) launchConfig(w *workload.Workload, rootfs string) linux.Config {
-	spec := w.Spec()
+func (s SandboxConfig) launchConfig(id string, spec workload.Spec, lifecycle Lifecycle, rootfs string) linux.Config {
 	dir := spec.WorkingDir
 	if dir == "" {
 		dir = "/"
 	}
-	return linux.Config{Version: linux.Version, WorkloadID: w.ID(),
+	return linux.Config{Version: linux.Version, WorkloadID: id,
 		Argv: append([]string{spec.Command}, spec.Args...), Env: append([]string{}, spec.Env...),
 		WorkingDir: dir, Rootfs: rootfs, StartupTimeout: s.StartupTimeout,
+		OnGuestExit: lifecycle.OnGuestExit, TerminationGrace: lifecycle.TerminationGrace,
 		Files: append([]linux.File(nil), s.Files...), Mounts: append([]linux.BindMount(nil), s.Mounts...)}
 }

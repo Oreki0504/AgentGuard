@@ -2,6 +2,19 @@ package audit
 
 import "testing"
 
+func TestIsNilSink(t *testing.T) {
+	for _, sink := range []Sink{nil, SinkFunc(nil), (*DiscardSink)(nil)} {
+		if !IsNilSink(sink) {
+			t.Errorf("missed nil sink of type %T", sink)
+		}
+	}
+	for _, sink := range []Sink{DiscardSink{}, &DiscardSink{}, SinkFunc(func(Event) {})} {
+		if IsNilSink(sink) {
+			t.Errorf("rejected valid sink of type %T", sink)
+		}
+	}
+}
+
 func TestSinkFuncRecordsEvent(t *testing.T) {
 	var got Event
 

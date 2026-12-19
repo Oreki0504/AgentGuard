@@ -181,6 +181,9 @@ func TestRunSandboxesByDefault(t *testing.T) {
 	if code != 7 || h.runtimes != 1 || h.direct != 0 || h.rt.config.Sandbox == nil {
 		t.Fatalf("code=%d runtimes=%d direct=%d", code, h.runtimes, h.direct)
 	}
+	if h.rt.spec.Security.Isolation != workload.IsolationRestricted {
+		t.Fatalf("sandbox CLI omitted restricted security intent: %+v", h.rt.spec.Security)
+	}
 	r := h.rt.spec.Resources
 	if h.rt.spec.Timeout != 2*time.Minute || r.MemoryBytes != 1<<30 || r.MaxTasks != 256 || r.CPUMilliCores != 1000 {
 		t.Fatalf("built-in defaults not applied: %+v", h.rt.spec)

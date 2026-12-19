@@ -27,7 +27,8 @@ const (
 	minWorkloadMemory    int64 = 64 << 20
 	defaultMinFreeMemory int64 = 512 << 20
 	minMinFreeMemory     int64 = 64 << 20
-	minCPUMilliCores           = 10
+	// MinCPUMilliCores is the fixed CPU floor shared with request admission.
+	MinCPUMilliCores = 10
 )
 
 // Baseline holds per-workload ceilings. Zero fields use defaults derived from
@@ -66,11 +67,12 @@ func (h realHost) Availability(root string) (hostcheck.Availability, error) {
 const (
 	ReasonRejectedBaseline  = "rejected_baseline"
 	ReasonRejectedAdmission = "rejected_admission"
+	ReasonRejectedSecurity  = "rejected_security"
 )
 
 // RejectedError reports a workload refused before any resource was created.
 type RejectedError struct {
-	Reason string // ReasonRejectedBaseline or ReasonRejectedAdmission
+	Reason string // ReasonRejectedBaseline, ReasonRejectedAdmission or ReasonRejectedSecurity
 	Detail string // e.g. "timeout", "memory", "available_memory"
 	Err    error
 }
@@ -148,8 +150,8 @@ func resolveBaseline(cfg Baseline, c hostcheck.Capacity) (Baseline, error) {
 	if b.MaxCPUMilliCores == 0 {
 		b.MaxCPUMilliCores = hostCPU
 	}
-	if b.MaxCPUMilliCores < minCPUMilliCores {
-		return Baseline{}, fmt.Errorf("max_cpu %d millicores is below the %d minimum", b.MaxCPUMilliCores, minCPUMilliCores)
+	if b.MaxCPUMilliCores < MinCPUMilliCores {
+		return Baseline{}, fmt.Errorf("max_cpu %d millicores is below the %d minimum", b.MaxCPUMilliCores, MinCPUMilliCores)
 	}
 	if b.MaxCPUMilliCores > hostCPU {
 		return Baseline{}, fmt.Errorf("max_cpu %d millicores exceeds the host's effective %d (limited by %s)",
@@ -195,8 +197,8 @@ func (b Baseline) check(spec workload.Spec) error {
 		return rejectBaseline("tasks", "tasks %d is below the minimum %d", r.MaxTasks, MinTasks)
 	case r.MaxTasks > b.MaxTasks:
 		return rejectBaseline("tasks", "tasks %d exceeds max_tasks %d", r.MaxTasks, b.MaxTasks)
-	case r.CPUMilliCores < minCPUMilliCores:
-		return rejectBaseline("cpu", "cpu %d millicores is below the minimum %d", r.CPUMilliCores, minCPUMilliCores)
+	case r.CPUMilliCores < MinCPUMilliCores:
+		return rejectBaseline("cpu", "cpu %d millicores is below the minimum %d", r.CPUMilliCores, MinCPUMilliCores)
 	case r.CPUMilliCores > b.MaxCPUMilliCores:
 		return rejectBaseline("cpu", "cpu %d millicores exceeds max_cpu %d", r.CPUMilliCores, b.MaxCPUMilliCores)
 	}

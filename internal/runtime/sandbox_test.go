@@ -43,7 +43,7 @@ func inspectLaunchConfig(t *testing.T, f *os.File) linux.Config {
 func TestSandboxLifecycleRequiresReady(t *testing.T) {
 	for _, mode := range []string{"success", "exec-error", "early-exit", "invalid-ready", "missing-exit"} {
 		t.Run(mode, func(t *testing.T) {
-			w, err := workload.New("sandbox-"+mode, testSpec(workload.Spec{Command: "/bin/sh", Args: []string{"-c", "exit 42"}, Env: []string{"SECRET=not-for-audit"}}))
+			w, err := workload.New("sandbox-"+mode, testSpec(workload.Spec{Command: "/bin/sh", Args: []string{"-c", "exit 42"}, Env: []string{"SECRET=not-for-audit"}, Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted}}))
 			if err != nil {
 				t.Fatal(err)
 			}

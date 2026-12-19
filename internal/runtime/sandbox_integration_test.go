@@ -128,6 +128,46 @@ func TestSandboxExecutionIntegration(t *testing.T) {
 	}
 }
 
+// Read-only kernel observations through the real launcher/Bootstrap path.
+// No namespace, mount, privilege or syscall-policy changes are attempted by
+// the Guest; this test verifies the existing bundle selected by the intent.
+func TestSandboxRestrictedIntentIntegration(t *testing.T) {
+	cfg := sandboxIntegrationConfig(t)
+	spec := sandboxSpec("/bin/sh", "-c", `while IFS= read -r line; do
+case "$line" in
+CapInh:*|CapPrm:*|CapEff:*|CapBnd:*|CapAmb:*|NoNewPrivs:*|Seccomp:*) printf '%s\n' "$line" ;;
+esac
+done < /proc/self/status
+IFS= read -r label < /proc/self/attr/apparmor/current || exit 1
+printf 'Label: %s\n' "$label"`)
+	spec.Security = workload.SecuritySpec{Isolation: workload.IsolationRestricted}
+	result, w, _, err := runSandboxIntegration(t, cfg, spec)
+	if err != nil || result.ExitCode != 0 || result.Stderr != "" || w.State() != workload.StateFinished || w.StartedAt().IsZero() {
+		t.Fatalf("result=%+v state=%s err=%v", result, w.State(), err)
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(result.Stdout), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			t.Fatalf("unexpected invariant output: %q", line)
+		}
+		fields[key] = strings.TrimSpace(value)
+	}
+	want := map[string]string{
+		"CapInh": "0000000000000000", "CapPrm": "0000000000000000", "CapEff": "0000000000000000",
+		"CapBnd": "0000000000000000", "CapAmb": "0000000000000000",
+		"NoNewPrivs": "1", "Seccomp": "2", "Label": "agentguard-launcher//workload (enforce)",
+	}
+	if len(fields) != len(want) {
+		t.Fatalf("unexpected invariants: %v", fields)
+	}
+	for key, value := range want {
+		if fields[key] != value {
+			t.Errorf("%s=%q, want %q", key, fields[key], value)
+		}
+	}
+}
+
 // One production launch checks the Go image and both Go/shell descendants.
 func TestSandboxConfinementIntegration(t *testing.T) {
 	cfg := sandboxIntegrationConfig(t)
