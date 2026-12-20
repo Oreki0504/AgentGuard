@@ -10,7 +10,7 @@ import (
 	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
 
-// Fixed bounds that operator configuration cannot change.
+// Per-Workload defaults and fixed bounds.
 const (
 	// MinTasks is the smallest task budget (processes plus threads, cgroup
 	// pids.max) a workload may have. The launcher and init Go runtimes count
@@ -18,8 +18,13 @@ const (
 	MinTasks = 16
 	// MaxTasksCeiling is the absolute upper bound for MaxTasks.
 	MaxTasksCeiling = 1024
-	// MaxTimeoutCeiling is the hard upper bound for a one-shot Task.
-	MaxTimeoutCeiling = 10 * time.Minute
+	// DefaultTimeout is the per-command duration used by trusted callers
+	// when no timeout is requested. A Workload Spec still requires a timeout.
+	DefaultTimeout = 10 * time.Minute
+	// DefaultMaxTimeout applies unless the host configures a different limit.
+	DefaultMaxTimeout = time.Hour
+	// MaxTimeoutCeiling caps the host-configured limit for a single Workload.
+	MaxTimeoutCeiling = 24 * time.Hour
 
 	defaultMaxMemoryCap  int64 = 4 << 30
 	defaultHostReserve   int64 = 1 << 30
@@ -83,11 +88,11 @@ func (e *RejectedError) Error() string {
 
 func (e *RejectedError) Unwrap() error { return e.Err }
 
-// ResolveMaxTimeout applies the same Task deadline ceiling to sandboxed
+// ResolveMaxTimeout applies the same command timeout ceiling to sandboxed
 // workloads and direct CLI runs.
 func ResolveMaxTimeout(limit time.Duration) (time.Duration, error) {
 	if limit == 0 {
-		return MaxTimeoutCeiling, nil
+		return DefaultMaxTimeout, nil
 	}
 	if limit < 0 || limit > MaxTimeoutCeiling {
 		return 0, fmt.Errorf("max_timeout %s must be positive and at most %s", limit, MaxTimeoutCeiling)

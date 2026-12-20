@@ -31,10 +31,9 @@ const (
 // Built-in per-run defaults, used when neither a flag nor defaults.* in the
 // config file sets a value.
 const (
-	builtinTimeout = 2 * time.Minute
-	builtinMemory  = int64(1 << 30)
-	builtinTasks   = 256
-	builtinCPU     = config.CPU(1)
+	builtinMemory = int64(1 << 30)
+	builtinTasks  = 256
+	builtinCPU    = config.CPU(1)
 )
 
 const defaultLauncher = "/usr/local/libexec/agentguard-launcher"
@@ -126,7 +125,7 @@ func cmdRun(args []string, d deps) int {
 	scratch := fs.String("scratch", "", "writable host directory exposed at /scratch (canonical path)")
 	workingDir := fs.String("cwd", "", "working directory (guest path in sandbox mode)")
 	startupTimeout := fs.Duration("startup-timeout", linux.DefaultStartupTimeout, "bounded sandbox startup deadline")
-	timeout := fs.Duration("timeout", 0, "run deadline, measured from start (default defaults.timeout or 2m; at most limits.max_timeout)")
+	timeout := fs.Duration("timeout", 0, "per-command timeout from start (defaults.timeout or 10m, up to limits.max_timeout)")
 	memory := fs.String("memory", "", "memory limit such as 512MiB (default defaults.memory or 1GiB)")
 	tasks := fs.Int("tasks", 0, "processes and threads, cgroup pids.max, 16-1024 (default defaults.tasks or 256)")
 	var cpu config.CPU
@@ -204,24 +203,16 @@ func cmdRun(args []string, d deps) int {
 		mounts = append(mounts, linux.BindMount{Source: source, Target: exposure.target, ReadOnly: exposure.readOnly})
 	}
 
+	runTimeout, err := resolveRunTimeout(f, set["timeout"], *timeout)
+	if err != nil {
+		fmt.Fprintf(d.stderr, "agentguard: %v (settings from %s)\n", err, loaded.Source())
+		return exitUsage
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if *unsafeDirect {
 		fmt.Fprintln(d.stderr, "agentguard: WARNING: --unsafe-direct runs the command on the host without isolation or cgroup limits")
-		limit, err := agruntime.ResolveMaxTimeout(time.Duration(f.Limits.MaxTimeout))
-		if err != nil {
-			fmt.Fprintf(d.stderr, "agentguard: %v (settings from %s)\n", err, loaded.Source())
-			return exitUsage
-		}
-		runTimeout, err := pickDuration(set["timeout"], *timeout, time.Duration(f.Defaults.Timeout), builtinTimeout, limit)
-		if err == nil && (runTimeout <= 0 || runTimeout > limit) {
-			err = fmt.Errorf("timeout must be between 0 and %s", limit)
-		}
-		if err != nil {
-			fmt.Fprintf(d.stderr, "agentguard: %v\n", err)
-			return exitUsage
-		}
 		result, err := d.runDirect(ctx, runner.Request{Command: command[0], Args: command[1:],
 			Timeout: runTimeout, WorkingDir: *workingDir, Env: env})
 		return reportResult(result, err, d.stdout, d.stderr)
@@ -261,7 +252,7 @@ func cmdRun(args []string, d deps) int {
 	// A configured default above its limit is an error; a built-in default
 	// is capped at the limit.
 	b := rt.Baseline()
-	spec := workload.Spec{Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted}}
+	spec := workload.Spec{Timeout: runTimeout, Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted}}
 	var errs []error
 	pickErr := func(err error) {
 		if err != nil {
@@ -273,8 +264,6 @@ func cmdRun(args []string, d deps) int {
 		memoryFlag, err = config.ParseSize(*memory)
 		pickErr(err)
 	}
-	spec.Timeout, err = pickDuration(set["timeout"], *timeout, time.Duration(f.Defaults.Timeout), builtinTimeout, b.MaxTimeout)
-	pickErr(err)
 	spec.Resources.MemoryBytes, err = pickInt64(set["memory"], memoryFlag, int64(f.Defaults.Memory), builtinMemory, b.MaxMemoryBytes, "memory")
 	pickErr(err)
 	taskCount, err := pickInt64(set["tasks"], int64(*tasks), int64(f.Defaults.Tasks), builtinTasks, int64(b.MaxTasks), "tasks")
@@ -315,17 +304,27 @@ func canonical(path string) (string, error) {
 	return abs, nil
 }
 
-func pickDuration(explicit bool, flagValue, configured, builtin, limit time.Duration) (time.Duration, error) {
-	switch {
-	case explicit:
-		return flagValue, nil
-	case configured > 0:
-		if configured > limit {
-			return 0, fmt.Errorf("defaults.timeout %s exceeds limits.max_timeout %s", configured, limit)
+// Apply the same limit before either execution path. Only the built-in
+// default can be shortened automatically when the host lowers its ceiling.
+func resolveRunTimeout(f config.File, explicit bool, requested time.Duration) (time.Duration, error) {
+	limit, err := agruntime.ResolveMaxTimeout(time.Duration(f.Limits.MaxTimeout))
+	if err != nil {
+		return 0, err
+	}
+	configured := time.Duration(f.Defaults.Timeout)
+	if configured > limit {
+		return 0, fmt.Errorf("defaults.timeout %s exceeds limits.max_timeout %s", configured, limit)
+	}
+	if explicit {
+		if requested <= 0 || requested > limit {
+			return 0, fmt.Errorf("timeout must be positive and at most %s", limit)
 		}
+		return requested, nil
+	}
+	if configured > 0 {
 		return configured, nil
 	}
-	return min(builtin, limit), nil
+	return min(agruntime.DefaultTimeout, limit), nil
 }
 
 func pickInt64(explicit bool, flagValue, configured, builtin, limit int64, name string) (int64, error) {

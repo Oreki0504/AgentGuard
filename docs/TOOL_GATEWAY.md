@@ -1,7 +1,7 @@
-# Tool Gateway static authorization and task workspaces (3B–3C)
+# Tool Gateway authorization, task workspaces and shell execution (3B–3G)
 
 The trusted Agent Runtime constructs an in-process Gateway from
-`internal/toolgateway` and calls `Execute`. Only the operator CLI
+`internal/toolgateway` and calls `Execute` or `ExecuteShell`. Only the operator CLI
 (`agentguard run`) exposes `--unsafe-direct`. The Gateway always requires a
 restricted sandbox.
 
@@ -10,7 +10,7 @@ restricted sandbox.
 One gateway binds an immutable static policy to one preconfigured Sandbox
 Runtime. The host integration is trusted to verify caller/task identity and load
 rules from operator-owned configuration, outside an agent-writable workspace.
-After verification the host calls `BindTask` or `AttachTask` to obtain an
+After verification the host calls `BindTask`, `AttachTask` or `BindShellTask` to obtain an
 opaque in-process binding. Keep all task management, policy, storage and
 Runtime configuration APIs private to the host. A task ID by itself grants no permission.
 `New` rejects rules assigning the same task to different subjects. A configured
@@ -22,8 +22,8 @@ must be unique for the lifetime of a Gateway.
 environment, requested capabilities, optional `workspace_access` and an
 optional activity label. It cannot set subject/task/request/Workload IDs,
 policy, decisions, profiles, mounts, security mode or host execution flags.
-A future transport must reject unknown input fields and keep binding
-establishment separate from request decoding.
+The [shell transport](../cmd/agentguard-shell/protocol.go) rejects
+unknown fields and keeps binding establishment separate from request decoding.
 
 The only supported capability is `command.execute`. A rule's `Resource`
 provides a safe logical label for audit. The agent can request a level of
@@ -31,7 +31,8 @@ file access but cannot specify the workspace identity or host path.
 
 ## Task ownership and storage
 
-- **Managed tasks** use `BindTask(subjectID, taskID)`. Configure
+- **Managed tasks** use `BindTask(subjectID, taskID)` for exact rules or
+  [`BindShellTask`](#task-scoped-shell) for shell rules. Configure
   `StaticPolicy.WorkspaceRoot` with an existing clean absolute directory owned
   by the effective host user. Use mode `0700` under an operator-controlled
   parent. Group or other write access, symlinks and `/` are rejected. Each
@@ -41,7 +42,7 @@ file access but cannot specify the workspace identity or host path.
   overlap the managed root, symlinks and missing projects are rejected. Passing `""` sets the
   binding maximum to `read_only`. A writable attachment needs an explicit
   `workload.WorkspaceReadWrite` from the host.
-- Concurrent opens of the same active task reuse its binding. A change of
+- Concurrent opens of an active exact-mode task reuse its binding. A change of
   owner, source, directory identity or binding maximum fails. Use a fresh task
   ID after close. The Gateway retains the reservation for its lifetime.
 - Call `CloseTask(binding)` to stop admission and drain admitted requests, or
@@ -52,7 +53,8 @@ file access but cannot specify the workspace identity or host path.
   managed task. The owner can inspect the retained files and explicitly
   remove that directory when done. An attached project stays in place and
   returns an empty path. Cancellation or an unsuccessful allowed request
-  marks `Partial`. A cleanup failure blocks further admission. Close still
+  marks `Partial`. A cleanup failure seals admission and cancels other
+  active commands on that task before the completion event. Close still
   releases the binding and reports an error with no output path if cleanup
   or managed directory identity cannot be confirmed.
 
@@ -65,7 +67,7 @@ sandbox. The standalone CLI retains its own workspace and scratch mappings.
 
 ## Per-request access
 
-The effective maximum is the lowest of the operator, exact rule and binding
+The effective maximum is the lowest of the operator, rule and binding
 limits in the order `none < read_only < read_write`. An omitted mode
 uses that maximum for managed tasks. Attached tasks also cap the default at
 `read_only`, even when writable. An explicit lower mode is preserved.
@@ -187,8 +189,17 @@ func runExample(ctx context.Context, rt *runtime.Runtime, sink audit.Sink, stora
 
 The host supplies a non-nil audit sink. The Gateway and Runtime constructors
 reject typed nil sinks, including a nil `audit.SinkFunc`. A sink shared by
-concurrent requests must be safe for concurrent calls. The existing sink
-interface has no durable-write acknowledgment.
+concurrent requests must be safe for concurrent calls. Runtime calls
+`Record` from lifecycle hooks, so a custom implementation must return
+promptly even when its log destination stalls. The sink interface has
+no durable-write acknowledgment.
+
+The reference helper shares one [bounded stream](../internal/audit/stream.go)
+between Runtime and Gateway. Its single writer removes free-form `detail`
+and preserves event order. Call `Flush` outside execution hooks to confirm
+writes through the current command. Stop producers before calling `Close`.
+If a write stalls, the stream cancels the session. An uninterruptible
+writer may remain until the pipe closes or the helper exits.
 
 ## Audit
 
@@ -206,7 +217,7 @@ carry no grant. An allowed read-only command can still exit nonzero with
 `tool_decision` records the authorization reason. `tool_execution` links the
 request to the Workload at the handoff to Runtime. Only `workload_started`
 confirms Guest startup. `tool_completed` records the final outcome and reason,
-with bounded cleanup flags on cleanup failure. Gateway events omit command
+including `cleanup_failed` and `resources_retained` when true. Gateway events omit command
 text, arguments, environment values, activity labels, stdout/stderr and raw
 error messages. Trusted identifiers and resource names must be safe to log.
 
@@ -250,17 +261,55 @@ the AppArmor profile's default rootfs location directly under `/tmp`.
 Ordinary test runs without both integration variables skip the host tests.
 Providing only one variable fails. Skips do not establish sandbox acceptance.
 
-## Planned extension
+## Task-scoped shell
 
-[Phase 3D](ROADMAP.md#phase-3d--task-scoped-shell-execution) adds a separate
-operator rule for a task-scoped shell. The host must select that mode when
-binding a managed task. Keep `sameCommand` and the exact path unchanged.
-The Gateway never retries an unmatched command through the shell.
+The trusted host selects this mode with a [`ShellRule`](../internal/toolgateway/shell.go)
+and `BindShellTask`. It supplies selected file contents and the task's
+access ceiling in `ShellTaskOptions`. The task must be managed. The Gateway
+rejects duplicate shell grants, mixing shell and exact rules for a task,
+and attempts to rebind the task. An exact miss always ends in denial.
 
-A shell request supplies bounded script text and an optional workspace
-mode. The host fixes the invocation, including `/bin/sh`, `-c`, the guest
-directory and environment. The Gateway checks the limits and actual launch
+A shell request supplies bounded script text, an optional workspace
+mode and an optional timeout. The Gateway constructs `/bin/sh -c` in
+`/workspace` with `PATH=/bin` and `LC_ALL=C`. The 16 KiB request limit
+includes the fixed command fields, leaving `MaxShellScriptBytes` (16,344)
+for the UTF-8 script. The Gateway checks the limits and actual launch
 frame for each new script before creating a Workload. A denied request
 returns a reason immediately. Later calls use the same task limits.
 
-This mode is planned. The examples and evidence above cover 3B and 3C.
+### Shell task limits in 3E
+
+The trusted host binds the limits once. By default the Gateway meters
+calls without imposing a task deadline or call cap. The host can enable
+either budget independently. These rules apply to managed shell tasks.
+
+- **Command timeout.** Use the host default (initially `10m`) when the Agent
+  omits a duration. The ceiling defaults to `1h`. Only the host can change
+  it, up to `24h`. Require a positive default within the configured ceiling.
+  Reject nonpositive requests or requests above the effective ceiling
+  before allocation. After a timeout and successful cleanup the Agent may
+  try again if the task is still open and has budget remaining.
+- **Deadline.** If set, the same absolute deadline covers all calls and
+  idle time between them. At expiry, close admission and cancel active
+  work even if its own timeout is later. Cleanup retains its independent
+  time bound.
+- **Calls.** Meter each bound execution attempt, including denials and
+  retries. A configured cap counts admitted calls. Reserve one allowance
+  atomically with the execution slot before allocation. A failed launch
+  or a nonzero exit still consumes that allowance. Denials consume none.
+  An offline `EvaluateShell` preview never reserves a slot or spends budget.
+- **Concurrency.** Keep one active Workload per shell task through cleanup.
+  Deny a concurrent submission while the slot is busy. Once the final
+  allowance is spent, deny further submissions without interrupting the
+  admitted call. Failed cleanup prevents further admission.
+
+Return distinct reasons for a busy task, an exhausted budget and a policy
+denial. Every denial creates zero Workloads. Explicit cancellation remains
+available with or without a task budget.
+
+The host supplies a private, size- and inode-limited tmpfs or trusted FUSE
+filesystem. The Gateway checks the pin and total capacity before staging,
+admission and output handoff. A failed command marks the task output
+`Partial` even when a later call succeeds. Unconfirmed cleanup blocks
+further calls and withholds the workspace path. See the [Pi reference
+session](PHASE_3.md) for an executable example and its limits.

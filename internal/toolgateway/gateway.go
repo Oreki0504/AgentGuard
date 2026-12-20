@@ -25,18 +25,22 @@ type Binding struct {
 type runWorkspace func(context.Context, *workload.Workload, *agruntime.Workspace) (runner.Result, error)
 
 type Gateway struct {
-	policy   StaticPolicy
-	audit    audit.Sink
-	run      runWorkspace
-	check    func([]workload.Spec, string, *agruntime.Workspace) error
-	rootInfo os.FileInfo
-	create   func(string, workload.Spec) (*workload.Workload, error)
-	mu       sync.Mutex
-	tasks    map[string]*task
+	policy     StaticPolicy
+	audit      audit.Sink
+	run        runWorkspace
+	check      func([]workload.Spec, string, *agruntime.Workspace) error
+	checkQuota func(*agruntime.Workspace, uint64, uint64) error
+	rootInfo   os.FileInfo
+	create     func(string, workload.Spec) (*workload.Workload, error)
+	mu         sync.Mutex
+	tasks      map[string]*task
 }
 
 // Use the same fixed-width, JSON-safe format for preflight and execution.
 func newWorkloadID() string { return "tool-" + rand.Text() }
+
+// Its size and encoding match every ID created by this process.
+var sampleWorkloadID = newWorkloadID()
 
 // New binds one immutable static policy to one trusted, preconfigured Runtime.
 // Reject any rule the configured sandbox cannot enforce before accepting tasks.
@@ -56,7 +60,11 @@ func New(rt *agruntime.Runtime, policy StaticPolicy, sink audit.Sink) (*Gateway,
 	for i, rule := range g.policy.Rules {
 		specs[i] = rule.Command.spec(rule.Limits, "preflight", workload.WorkspaceNone)
 	}
-	if err := g.check(specs, newWorkloadID(), nil); err != nil {
+	for _, shell := range g.policy.ShellRules {
+		rule := shell.preflight()
+		specs = append(specs, rule.Command.spec(rule.Limits, "preflight", workload.WorkspaceNone))
+	}
+	if err := g.check(specs, sampleWorkloadID, nil); err != nil {
 		return nil, fmt.Errorf("incompatible tool policy: %w", err)
 	}
 	return g, nil
@@ -79,7 +87,11 @@ func newGateway(run runWorkspace, policy StaticPolicy, sink audit.Sink) (*Gatewa
 	for _, rule := range p.Rules {
 		tasks[rule.TaskID] = &task{subjectID: rule.SubjectID, taskID: rule.TaskID}
 	}
-	return &Gateway{policy: p, audit: sink, run: run, create: workload.New, tasks: tasks, rootInfo: info}, nil
+	for _, rule := range p.ShellRules {
+		tasks[rule.TaskID] = &task{subjectID: rule.SubjectID, taskID: rule.TaskID}
+	}
+	return &Gateway{policy: p, audit: sink, run: run, create: workload.New, tasks: tasks, rootInfo: info,
+		checkQuota: (*agruntime.Workspace).CheckQuota}, nil
 }
 
 func (g *Gateway) ready() bool {
@@ -170,6 +182,10 @@ type ToolResult struct {
 // Execute is the protected ingress. DENY never constructs a Workload, allocates
 // a Workload ID or invokes Runtime. ALLOW never retries after a Runtime failure.
 func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolResult {
+	return g.execute(ctx, b, req, nil)
+}
+
+func (g *Gateway) execute(ctx context.Context, b Binding, req ToolRequest, shell *ShellRequest) ToolResult {
 	result := ToolResult{RequestID: "req-" + rand.Text(), Outcome: NotStarted}
 	t := g.acquire(b, true)
 	if t != nil {
@@ -184,7 +200,11 @@ func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolR
 	var approved authorized
 	if t != nil {
 		result.TaskID, result.SubjectID = b.taskID, b.subjectID
-		eval, approved = decide(g.policy, t, req)
+		if shell != nil {
+			eval, approved = g.admitShell(ctx, t, *shell)
+		} else {
+			eval, approved = decide(g.policy, t, req)
+		}
 	}
 	result.Decision, result.DecisionReason, result.Reason = eval.Decision, eval.Reason, eval.Reason
 	if eval.Decision == Allow {
@@ -217,15 +237,27 @@ func (g *Gateway) Execute(ctx context.Context, b Binding, req ToolRequest) ToolR
 	}
 	result.WorkloadID = w.ID()
 	g.record(audit.EventToolExecution, result, log)
+	// Task cancellation may have raced creation or audit delivery. Its
+	// AfterFunc runs asynchronously, so propagate it here before Runtime.
+	if t.ctx.Err() != nil {
+		cancel()
+	}
 	run, err := g.run(ctx, w, t.workspace)
+	failedCleanup := run.CleanupFailed || run.ResourcesRetained
+	if failedCleanup {
+		t.failCleanup()
+	}
 	result.Execution = &Execution{State: w.State(), ExitCode: run.ExitCode, LauncherSignal: run.Signal,
 		GuestExited: run.GuestExited, Stdout: t.guestOutput(run.Stdout), Stderr: t.guestOutput(run.Stderr),
 		StdoutTruncated: run.StdoutTruncated, StderrTruncated: run.StderrTruncated,
 		Duration: run.Duration, DescendantsKilled: run.DescendantsKilled,
 		RuntimeReason: runtimeReason(run), TimedOut: run.TimedOut, Canceled: run.Canceled,
 		CleanupFailed: run.CleanupFailed, ResourcesRetained: run.ResourcesRetained}
+	if t.shell != nil {
+		boundShellOutput(result.Execution)
+	}
 	switch {
-	case run.CleanupFailed || run.ResourcesRetained:
+	case failedCleanup:
 		result.Outcome = CleanupFailed
 	case run.Canceled:
 		result.Outcome = Canceled
@@ -269,7 +301,8 @@ func (g *Gateway) record(kind audit.EventType, result ToolResult, event audit.Ev
 		outcome = "runtime_invoked"
 	}
 	var detail string
-	if e := result.Execution; e != nil && result.Outcome == CleanupFailed {
+	if e := result.Execution; kind == audit.EventToolCompleted && e != nil && result.Outcome == CleanupFailed {
+		event.CleanupFailed, event.ResourcesRetained = e.CleanupFailed, e.ResourcesRetained
 		detail = fmt.Sprintf("cleanup_failed=%t,resources_retained=%t", e.CleanupFailed, e.ResourcesRetained)
 	}
 	event.Time, event.Type, event.Gateway = time.Now(), kind, "tool"

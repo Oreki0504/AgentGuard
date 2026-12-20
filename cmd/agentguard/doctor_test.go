@@ -7,9 +7,34 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Oreki0504/AgentGuard/internal/config"
 	"github.com/Oreki0504/AgentGuard/internal/hostcheck"
 )
+
+func TestDoctorReportsCommandTimeout(t *testing.T) {
+	h := newHarness(t, hostWithMemory(8))
+	limits := func(cfg config.File) map[string]check {
+		var r report
+		describeLimits(&r, config.Loaded{File: cfg}, "/sys/fs/cgroup/test", h.deps)
+		byName := make(map[string]check)
+		for _, c := range r.Checks {
+			byName[c.Name] = c
+		}
+		return byName
+	}
+	var cfg config.File
+	got := limits(cfg)
+	if got["max_timeout"].Detail != "1h0m0s (default)" || got["defaults.timeout"].Detail != "10m0s (default)" {
+		t.Fatalf("incorrect timeout defaults: %+v", got)
+	}
+	cfg.Limits.MaxTimeout = config.Duration(time.Minute)
+	cfg.Defaults.Timeout = config.Duration(2 * time.Minute)
+	if got := limits(cfg)["defaults.timeout"]; got.Status != statusFail || !strings.Contains(got.Detail, "exceeds") {
+		t.Fatalf("invalid default: %+v", got)
+	}
+}
 
 func TestDoctorSwapControl(t *testing.T) {
 	root := t.TempDir()

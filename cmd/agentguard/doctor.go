@@ -265,6 +265,11 @@ func describeLimits(r *report, loaded config.Loaded, root string, d deps) {
 		return "default"
 	}
 	r.add("limits", "max_timeout", statusInfo, "%s (%s)", b.MaxTimeout, source(f.Limits.MaxTimeout != 0))
+	if timeout, err := resolveRunTimeout(f, false, 0); err != nil {
+		r.add("limits", "defaults.timeout", statusFail, "%v", err)
+	} else {
+		r.add("limits", "defaults.timeout", statusInfo, "%s (%s)", timeout, source(f.Defaults.Timeout != 0))
+	}
 	r.add("limits", "max_memory", statusInfo, "%s (%s)", hostcheck.FormatBytes(float64(b.MaxMemoryBytes)), source(f.Limits.MaxMemory != 0))
 	r.add("limits", "host_reserve", statusInfo, "%s (%s)", hostcheck.FormatBytes(float64(b.HostReserveBytes)), source(f.Limits.HostReserve != 0))
 	r.add("limits", "max_tasks", statusInfo, "%d (%s)", b.MaxTasks, source(f.Limits.MaxTasks != 0))

@@ -612,15 +612,15 @@ kill and no swap), task and CPU limits, and AgentGuard refuses to run on hosts
 below its minimum. Admission based on current headroom is best effort:
 concurrent runs can race, so the delegated root's own limits must cap the
 aggregate. Gateway scratch uses a fresh size-limited tmpfs. Managed task
-output survives close until owner cleanup. Managed storage, writable
+output survives close until owner cleanup. Exact-mode managed storage, writable
 attachments and operator-provided CLI scratch have no AgentGuard disk quota.
 The operator must provide sufficient storage, monitor usage and arrange
 cleanup. Running out of space can prevent binding or leave partial output.
 
-### Planned task-scoped shell risks
+### Task-scoped shell risks
 
 The [3D shell mode](ROADMAP.md#phase-3d--task-scoped-shell-execution)
-would let an Agent choose arbitrary scripts within a task. Assume scripts,
+lets an Agent choose arbitrary scripts within a managed task. Assume scripts,
 project files and command output can be hostile. A script can read all
 exposed data, return it through stdout or destroy writable files. A fresh
 Workload can still run code left in the workspace by a previous call.
@@ -629,15 +629,38 @@ Workload can still run code left in the workspace by a previous call.
   and its model provider may see. Exclude credentials, host control sockets
   and links to unrelated files. Keep trusted tools and checks outside the
   writable tree. Treat results as untrusted and never apply them automatically.
-- Require the 3E deadline, call limit, bounded output, serialized execution
-  and storage quota before autonomous trials. Test exhaustion across retries
-  and concurrent submissions. A new Workload must not renew the task budget.
+- Enforce [3E resource limits](ROADMAP.md#phase-3e--task-budgets-and-offline-development-tools),
+  bounded output, serialized execution through cleanup and a storage quota.
+  The host must dedicate a bounded filesystem to the task and trust its
+  implementation. Checking the pinned filesystem's reported blocks and
+  inodes cannot detect a dishonest FUSE server or prevent the host from
+  changing the limits. Budget for filesystem metadata and the host-side
+  result copy as well.
+  Keep cancellation available even with no task deadline or call cap.
+- Per-command limits alone allow repeated calls to consume resources over
+  time. The host chooses whether to bound total duration or admitted calls.
+  Test both limits across retries and concurrent submissions when enabled.
+  Denied requests still cost host time and audit space. The trusted host
+  must account for request traffic and retained data across tasks.
+- Keep log I/O out of Runtime lifecycle hooks. Test a full pipe with the
+  reader still open as well as a disconnected reader. The reference
+  helper cancels on audit failure and withholds results. Pending records
+  can be lost. Durable audit storage remains a host responsibility.
+- Treat verification as execution of untrusted code. An independent test
+  may load the Agent's changes. Run it in a fresh restricted sandbox with
+  a clean project copy and read-only checks. Never run the returned project
+  directly on the host.
 - Test the Pi integration for direct host tools and local fallback on
   errors. The host integration remains trusted. Guest socket restrictions
-  cannot control data sent by the host to a model provider.
+  cannot control data sent by the host to a model provider. Treat retained
+  conversation history, provider buffers and credentials as host resources
+  outside the Workload's memory limit.
 
-These are acceptance requirements for the planned mode. The 3C evidence
-covers exact commands only.
+The [script fixture](PHASE_3.md#host-verification) exercises a trusted
+local Pi integration and a disposable filesystem. The socket probe uses
+the same restricted profile in the [3C suite](PHASE_3C.md). It covers
+one IPv4 stream socket operation. Neither test establishes provider
+confidentiality or comprehensive network isolation.
 
 ---
 

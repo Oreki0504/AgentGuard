@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -33,6 +34,31 @@ func workspaceSpec(mode workload.WorkspaceAccess) workload.Spec {
 	return testSpec(workload.Spec{Command: "/bin/sh", WorkingDir: "/workspace", Security: workload.SecuritySpec{
 		Isolation: workload.IsolationRestricted, Workspace: mode, WorkspaceID: "task-files",
 	}})
+}
+
+func TestWorkspaceQuotaUsesTotalCapacity(t *testing.T) {
+	const size, files = 8 << 20, 1024
+	fs := syscall.Statfs_t{Type: 0x65735546, Frsize: 1024, Bsize: 4096, Blocks: size / 1024, Files: files}
+	if !withinStorageLimit(fs, size, files) || withinStorageLimit(fs, size-1, files) || withinStorageLimit(fs, size, files-1) {
+		t.Fatal("expected exact byte and inode ceilings independent of free space and preferred I/O size")
+	}
+	fs.Type = 0x01021994
+	if !withinStorageLimit(fs, size, files) {
+		t.Fatal("rejected bounded tmpfs")
+	}
+	for name, change := range map[string]func(*syscall.Statfs_t){
+		"unsupported filesystem": func(s *syscall.Statfs_t) { s.Type = 0 },
+		"unknown block size":     func(s *syscall.Statfs_t) { s.Frsize = 0 },
+		"unlimited blocks":       func(s *syscall.Statfs_t) { s.Blocks = 0 },
+		"unlimited inodes":       func(s *syscall.Statfs_t) { s.Files = 0 },
+		"overflow":               func(s *syscall.Statfs_t) { s.Blocks = 1 << 54 },
+	} {
+		invalid := fs
+		change(&invalid)
+		if withinStorageLimit(invalid, size, files) {
+			t.Error("accepted", name)
+		}
+	}
 }
 
 func TestWorkspacePinRejectsUnsafePathsAndReplacement(t *testing.T) {

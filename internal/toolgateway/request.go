@@ -1,6 +1,6 @@
-// Package toolgateway implements the single-host static Tool Gateway. Only a
-// trusted host integration may construct a Gateway or bind caller/task context.
-// Agent data enters through ToolRequest, never through those trusted APIs.
+// Package toolgateway authorizes exact commands and task-scoped shell scripts.
+// Only trusted host code may construct a Gateway or bind caller/task context.
+// Agent data enters through ToolRequest or ShellRequest.
 package toolgateway
 
 import (
@@ -18,7 +18,7 @@ import (
 type Capability string
 
 // CommandExecution is the only supported capability. Task file access is
-// authorized separately for each exact command.
+// authorized separately for each command.
 const CommandExecution Capability = "command.execute"
 
 type Command struct {

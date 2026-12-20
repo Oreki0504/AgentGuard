@@ -85,7 +85,7 @@ func TestResolveBaselineDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.MaxTimeout != 10*time.Minute || b.MaxMemoryBytes != 4*testGiB || b.HostReserveBytes != testGiB ||
+	if b.MaxTimeout != time.Hour || b.MaxMemoryBytes != 4*testGiB || b.HostReserveBytes != testGiB ||
 		b.MaxTasks != 1024 || b.MaxCPUMilliCores != 4000 {
 		t.Fatalf("defaults = %+v", b)
 	}
@@ -107,7 +107,8 @@ func TestResolveBaselineRejectsWhatHostCannotHonor(t *testing.T) {
 	c := passingHost().capacity
 	cases := map[string]Baseline{
 		"negative":           {MaxTasks: -1},
-		"timeout over 10m":   {MaxTimeout: 11 * time.Minute},
+		"negative timeout":   {MaxTimeout: -1},
+		"timeout over 24h":   {MaxTimeout: 24*time.Hour + 1},
 		"reserve too small":  {HostReserveBytes: 256 << 20},
 		"memory over usable": {MaxMemoryBytes: 7*testGiB + 1},
 		"memory too small":   {MaxMemoryBytes: 32 << 20},
@@ -155,7 +156,7 @@ func TestBaselineCheck(t *testing.T) {
 	mutate := func(f func(*workload.Spec)) workload.Spec { s := ok; f(&s); return s }
 	cases := map[string]workload.Spec{
 		"timeout":      mutate(func(s *workload.Spec) { s.Timeout = 0 }),
-		"timeout max":  mutate(func(s *workload.Spec) { s.Timeout = 10*time.Minute + 1 }),
+		"timeout max":  mutate(func(s *workload.Spec) { s.Timeout = time.Hour + 1 }),
 		"memory":       mutate(func(s *workload.Spec) { s.Resources.MemoryBytes = 0 }),
 		"memory max":   mutate(func(s *workload.Spec) { s.Resources.MemoryBytes = 4*testGiB + 1 }),
 		"tasks":        mutate(func(s *workload.Spec) { s.Resources.MaxTasks = 15 }),
@@ -171,11 +172,22 @@ func TestBaselineCheck(t *testing.T) {
 		}
 	}
 	edge := mutate(func(s *workload.Spec) {
-		s.Timeout = 10 * time.Minute
+		s.Timeout = time.Hour
 		s.Resources = workload.ResourceSpec{MemoryBytes: 4 * testGiB, MaxTasks: 1024, CPUMilliCores: 4000}
 	})
 	if err := b.check(edge); err != nil {
 		t.Fatalf("exact limits must pass: %v", err)
+	}
+	edge.Timeout = 24 * time.Hour
+	if err := b.check(edge); err == nil {
+		t.Fatal("24h command accepted without a configured ceiling")
+	}
+	extended, err := resolveBaseline(Baseline{MaxTimeout: 24 * time.Hour}, passingHost().capacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := extended.check(edge); err != nil {
+		t.Fatalf("24h command with explicit ceiling: %v", err)
 	}
 }
 

@@ -406,6 +406,18 @@ func TestExecutionResultsAndAuditRedaction(t *testing.T) {
 			if err != nil || strings.Contains(string(encoded), "SECRET") || strings.Contains(string(encoded), "TOKEN") {
 				t.Fatalf("audit leak: %s: %v", encoded, err)
 			}
+			for i, event := range c.events {
+				if event.CleanupFailed != (i == 2 && tc.run.CleanupFailed) || event.ResourcesRetained != (i == 2 && tc.run.ResourcesRetained) {
+					t.Fatalf("unexpected cleanup evidence on %s: %+v", event.Type, event)
+				}
+			}
+			completed := c.events[2]
+			completed.Detail = ""
+			redacted, err := json.Marshal(completed)
+			if err != nil || strings.Contains(string(redacted), `"cleanup_failed":true`) != tc.run.CleanupFailed ||
+				strings.Contains(string(redacted), `"resources_retained":true`) != tc.run.ResourcesRetained {
+				t.Fatalf("redacted cleanup evidence: %s: %v", redacted, err)
+			}
 		})
 	}
 }

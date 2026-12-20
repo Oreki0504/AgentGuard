@@ -24,19 +24,17 @@ func writeConfig(t *testing.T, dir, body string, mode os.FileMode) string {
 	return path
 }
 
-const example = `{
-  "limits": {"max_timeout": "10m", "max_memory": "4GiB", "host_reserve": "1GiB", "max_tasks": 1024, "max_cpu": 2},
-  "defaults": {"timeout": "2m", "memory": "1GiB", "tasks": 256, "cpu": 1},
-  "admission": {"min_free_memory": "512MiB"},
-  "lifecycle": {"on_guest_exit": "wait", "termination_grace": "1s"}
-}`
-
-func TestParseExample(t *testing.T) {
-	f, err := Parse([]byte(example))
+func TestShippedExampleParses(t *testing.T) {
+	data, err := os.ReadFile("../../contrib/agentguard.example.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if time.Duration(f.Limits.MaxTimeout) != 10*time.Minute || f.Limits.MaxMemory != 4<<30 || f.Limits.MaxTasks != 1024 ||
+	f, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Duration(f.Limits.MaxTimeout) != time.Hour || time.Duration(f.Defaults.Timeout) != 10*time.Minute ||
+		f.Limits.MaxMemory != 4<<30 || f.Limits.MaxTasks != 1024 ||
 		f.Limits.MaxCPU != 2 || f.Defaults.Tasks != 256 || f.Admission.MinFreeMemory != 512<<20 ||
 		f.Lifecycle.OnGuestExit != "wait" || time.Duration(f.Lifecycle.TerminationGrace) != time.Second {
 		t.Fatalf("parsed = %+v", f)
@@ -189,16 +187,5 @@ func TestWithinFailsClosedOnSymlinkLoop(t *testing.T) {
 	}
 	if !Within(filepath.Join(loop, "config.json"), t.TempDir()) {
 		t.Fatal("allowed writable mount despite an unresolvable config path")
-	}
-}
-
-// The shipped example must stay valid.
-func TestShippedExampleParses(t *testing.T) {
-	data, err := os.ReadFile("../../contrib/agentguard.example.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Parse(data); err != nil {
-		t.Fatal(err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
@@ -36,6 +37,32 @@ func (ws *Workspace) Check() error {
 		return fmt.Errorf("missing workspace binding")
 	}
 	return linux.CheckDirectory(ws.dir)
+}
+
+// CheckQuota verifies a host-provisioned byte and inode ceiling on the pinned
+// filesystem. Free space is not a quota. The trusted host must dedicate the
+// filesystem to the task and keep its limits in force through retention.
+func (ws *Workspace) CheckQuota(maxBytes, maxFiles uint64) error {
+	if err := ws.Check(); err != nil {
+		return err
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(int(ws.dir.Fd()), &fs); err != nil {
+		return err
+	}
+	if !withinStorageLimit(fs, maxBytes, maxFiles) {
+		return fmt.Errorf("workspace filesystem exceeds the configured storage bounds")
+	}
+	return nil
+}
+
+func withinStorageLimit(fs syscall.Statfs_t, maxBytes, maxFiles uint64) bool {
+	const tmpfs, fuse = 0x01021994, 0x65735546
+	// FUSE can report a preferred I/O size different from the fundamental
+	// size used for block counts. Divide the ceiling to avoid overflow.
+	return (fs.Type == tmpfs || fs.Type == fuse) && fs.Frsize > 0 &&
+		fs.Blocks > 0 && fs.Blocks <= maxBytes/uint64(fs.Frsize) &&
+		fs.Files > 0 && fs.Files <= maxFiles
 }
 
 // Matches verifies that the pin identifies an allocation recorded by its owner.

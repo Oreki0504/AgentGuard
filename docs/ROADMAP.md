@@ -8,9 +8,10 @@
 >
 > This file defines **what to build, in what order, and how to know each phase is complete**.
 
-**Current focus — [Phase 3D, task-scoped shell execution](#phase-3d--task-scoped-shell-execution).**
+**Next milestone — [Phase 4, Model Gateway MVP](#phase-4--model-gateway-mvp).**
 The restricted intent (3A) and static Tool Gateway (3B) passed host tests
 on 2026-12-18. [Task workspaces and per-request access (3C)](PHASE_3C.md)
+and [autonomous shell execution on the offline fixture (3D–3G)](PHASE_3.md#host-verification)
 passed on 2026-12-19.
 Each Gateway uses local decisions until all three MVPs pass acceptance.
 
@@ -304,7 +305,7 @@ directory identity, socket restrictions and redacted audit correlation.
 
 ### Phase 3D — Task-scoped shell execution
 
-**Next.** Prove that a second command can depend on the first command's
+The reference implementation proves that a second command can depend on the first command's
 output without pre-registering either script. Start with the installed
 `/bin/sh` and a managed workspace on the development host.
 
@@ -317,77 +318,120 @@ output without pre-registering either script. Start with the installed
 - Preflight the fixed configuration and workspace at binding time. Validate
   the final request snapshot and encoded launch size before allocation.
   Start a fresh `restricted` Workload for each admitted command.
-- [ ] Use output from one call to construct a new script for the next call.
+- [x] Use output from one call to construct a new script for the next call.
   Vary the first result and verify that the second script changes. Check
   distinct Workload IDs, shared task files and zero permission prompts.
-- [ ] Check missing rules, changed arguments in exact mode, excessive access,
+- [x] Check missing rules, changed arguments in exact mode, excessive access,
   oversized scripts and stale bindings. Each denial creates zero Workloads.
   Keep the 3B and 3C regression suites passing.
 
-Limit this milestone to controlled fixtures until 3E passes.
+The [reference session](PHASE_3.md) uses a controlled, offline project.
 
 ### Phase 3E — Task budgets and offline development tools
 
-- Set one task deadline and an atomic call limit. Count retries, bound
-  returned output and stop active work at the deadline. Start with one
-  active Workload per shell task so concurrent calls cannot multiply CPU,
-  memory or process limits. Keep the slot until cleanup finishes.
-- Stage a private copy of a small project in quota-backed managed storage.
-  Supply a tested, read-only set of tools for searching, editing and running
-  its tests offline. Keep host credentials and the original checkout out
-  of the sandbox. Return changed files to the verified owner after close.
-- [ ] Show that retries cannot reset the deadline or call count. Race two
-  calls for the last slot. Test storage exhaustion, cancellation and failed
-  cleanup. Stop new work when a required limit cannot be enforced.
-- [ ] Run a failing test, edit the copy and rerun it successfully. Preserve
-  the initial nonzero exit in the results and the 3C `TaskOutput.Partial`
-  flag. Judge the fix independently. A failed test must leave the task
-  usable when cleanup succeeds.
-- [ ] Verify the original tree is unchanged and the tested Guest cannot open
-  a network socket. Record the [limits of this evidence](THREAT_MODEL.md#linux-sandbox-implementation-boundary).
+#### 3E.1 — Resource limits and optional task budgets
+
+Keep the host protected even when the Agent needs many short calls to
+diagnose a failure. One shell call can run a whole build, so measure call
+count separately from resource use.
+
+| Scope | Policy for shell tasks |
+| --- | --- |
+| Each Workload | Enforce CPU, memory and PID limits. Bound output and report truncation. |
+| Command timeout | Default to `10m` per command. The Agent can request up to `1h` by default. The host can configure the ceiling up to `24h`. |
+| Task workspace | Enforce a disk quota from staging through retention. Keep temporary storage bounded per Workload. |
+| Task execution | Support cancellation. Admit one Workload at a time, holding the slot through cleanup. Count all attempts, including denials and retries. |
+| Optional task budgets | By default, neither total duration nor call count is capped. The host can set a deadline, a cap on admitted calls or both. |
+| Model use | The host manages spending. Phase 4 adds token limits at the Model Gateway. |
+
+- [x] Verify the `10m` default and the `1h` default ceiling. Accept `24h` only
+  when the host sets that ceiling. Reject higher host settings and deny
+  requests above the effective ceiling before allocation.
+- [x] With both optional task budgets absent, time out one command and run
+  another after cleanup. Verify that the host can still cancel the task.
+- [x] Test each budget alone and both together. Race two calls for the last
+  allowance and verify only one starts. Check that a deadline cancels active
+  work and blocks later calls. Retries cannot reset either limit.
+- [x] Exercise output truncation, storage exhaustion and failed cleanup.
+  Stop admission if a required protection or configured limit cannot be
+  enforced. See the [shell task limits](TOOL_GATEWAY.md#shell-task-limits-in-3e).
+
+#### 3E.2 — Offline development environment
+
+Start with a small script project that can run its tests via `sh test.sh`.
+Stage a private copy of selected inputs before admitting the first call.
+Provide read-only tools and their dependencies for searching, editing and
+testing offline. Keep credentials and the original checkout outside the
+sandbox. Return the candidate changes to the verified owner after close.
+
+- [x] On the installed sandbox, run a failing test, find and inspect the
+  relevant source, edit the copy and rerun the test successfully. Preserve
+  the initial nonzero exit and the 3C `TaskOutput.Partial` flag. A failed
+  test must leave the task usable when cleanup succeeds.
+- [x] Verify that workspace edits persist across calls. Check that shell
+  variables, changes to the working directory and `/tmp` files do not.
+- [x] Verify the original tree is unchanged and the restricted Guest probe
+  receives `EPERM` opening an IPv4 stream socket. Record the [limits of this evidence](THREAT_MODEL.md#linux-sandbox-implementation-boundary).
+
+Track compiled projects separately. Before claiming support for `go test`,
+demonstrate offline toolchain loading, compilation and execution of the
+generated test binary under confinement. Keep the existing `noexec` defaults.
+See the [Linux tool and build constraints](ARCHITECTURE.md#offline-development-and-native-builds).
 
 ### Phase 3F — Pi reference integration
 
 - Expose one shell tool through a small trusted adapter. Keep the binding
-  on the host. Forward scripts, access requests and cancellation to the
-  Tool Gateway. Return bounded output, exit status and denial reasons to
-  the Agent.
+  on the host. Describe which files persist and that each call starts a
+  fresh shell. Forward scripts, optional access and timeout requests, and
+  cancellation. Return bounded output, truncation flags, exit status and
+  denial reasons. Leave planning and recovery to the Agent.
 - Disable direct host tools, shell shortcuts and untrusted extensions in
   the test configuration. Keep model access and credentials outside the
   Workload. Keep the Go Gateway independent of Pi and the model provider.
-- [ ] Run a repeatable session through the adapter. Trace every tool call
+- [x] Validate the bound task's access and limits before the first model
+  request. Return the granted access mode for each allowed call.
+- [x] Run a repeatable session through the adapter. Trace every tool call
   to a Gateway decision. A denial, disconnect or sandbox failure must never
   trigger a local command or a retry with wider permissions.
 
 ### Phase 3G — Autonomous task acceptance
 
-- [ ] Give a real Agent a failing project and a goal. Supply no command
+[Accepted on the Linux development host](PHASE_3.md#host-verification) on 2026-12-19.
+
+- [x] Give a real Agent a failing project and a goal. Supply no command
   sequence. Observe it diagnose, edit and retest without intervention.
-  Verify the returned change with a separate test the Agent cannot edit.
-- [ ] On a read-only task, request `read_write` through the adapter. Verify
+- [x] Rebuild the candidate from a clean copy of the original revision and
+  the returned changes. In fresh restricted sandboxes, verify that the
+  same independent test fails on the original and passes on the candidate.
+  Keep the test outside the Agent's writable tree. Judge the returned
+  change independently of the Agent's command sequence and intermediate
+  exit codes.
+- [x] On a read-only task, request `read_write` through the adapter. Verify
   `DENY`, zero Workloads for that request and a successful read-only retry.
   Separately verify that an allowed read-only script cannot write to task
   files. Check cancellation and budget exhaustion in separate runs.
-- [ ] Record the fixture revision, tool set, model, task limits, calls,
+- [x] Record the fixture revision, tool set, model, task limits, calls,
   denials, elapsed time, outcome and cleanup evidence. Keep raw scripts,
   secrets and tool output out of audit logs. Report failed runs as well.
+- [x] Repeat the goal-only trial through independent verification on the
+  updated filesystem after the interrupted session.
 
 ### Acceptance Criteria
 
-- [ ] Agent requests cannot directly invoke unrestricted execution through the Tool Gateway path.
-- [ ] Tool Gateway validates incoming requests.
-- [ ] Every protected tool request receives an explicit authorization decision.
-- [ ] Denied requests never create a Workload in either execution mode.
+- [x] Agent requests cannot directly invoke unrestricted execution through the Tool Gateway path.
+- [x] Tool Gateway validates incoming requests.
+- [x] Every protected tool request receives an explicit authorization decision.
+- [x] Denied requests never create a Workload in either execution mode.
 - [x] A new managed task starts empty. A second Workload reads the first Workload's output. The owner can retrieve it after task closure.
 - [x] A different managed task cannot read the first task's files. Closing an attached task never removes the user's project.
 - [x] A request with `none` cannot access task files. Read-only requests cannot modify them. Authorized writes persist. Unsupported capabilities create no Workloads.
-- [ ] A task can run scripts chosen from previous results without interactive permission checks.
-- [ ] No request or retry can increase task authority or reset a task budget.
-- [ ] Allowed execution requests create a validated WorkloadSpec.
-- [ ] Sandbox execution respects the authorized constraints and the Security Baseline.
-- [ ] ToolResult reports execution outcome consistently.
-- [ ] Important allow, deny, execution, timeout, and cleanup events are correlated.
-- [ ] Audit output avoids leaking sensitive data.
+- [x] A task can run scripts chosen from previous results without interactive permission checks.
+- [x] No request or retry can increase task authority or reset a configured task budget.
+- [x] Allowed execution requests create a validated WorkloadSpec.
+- [x] Sandbox execution respects the authorized constraints and the Security Baseline.
+- [x] ToolResult reports execution outcome consistently.
+- [x] Important allow, deny, execution, timeout, and cleanup events are correlated.
+- [x] Audit output avoids leaking sensitive data.
 - [x] End-to-end tests cover allowed and denied static command requests under the fixed sandbox profile (3B).
 
 ### MVP Complete When
@@ -397,6 +441,32 @@ permission prompts. An independent test verifies the fix. The audit trail
 links each request to a decision and each started Workload to its outcome
 and cleanup. The original project stays unchanged. The negative cases and
 the existing static and workspace tests also pass.
+
+### Measuring the effect on task success
+
+After 3G, run a paired experiment to measure how AgentGuard affects the
+Agent's ability to solve authorized tasks. This comparison is separate
+from MVP acceptance.
+
+1. Choose a small set of offline repair tasks. Run each attempt in a fresh,
+   isolated environment with the same resource limits, no host credentials
+   and no Guest network access. Behind the same shell interface, use a
+   minimal executor for the baseline and AgentGuard for the comparison.
+   The baseline exists only in the experiment. Never send a denied or
+   failed AgentGuard call to it.
+2. Fix the Pi and model versions, prompt, tools, project revision and
+   budgets for each pair. Alternate the order, repeat pairs and reset the
+   session and project before every run. Apply the same isolated 3G checks
+   to both groups.
+3. For each group, report verified fixes divided by all attempts and list
+   tasks only one group solved. Include elapsed time, tokens, tool calls
+   and denials for failed and successful attempts. Divide the total cost
+   of all attempts by verified fixes for cost per fix. Report N/A if none
+   passed.
+4. Separate recovered denials from failures attributable to policy,
+   missing tools, runtime errors or exhausted budgets. Leave uncertain
+   causes unclassified. Publish only sanitized results and state which
+   tasks and environments they cover.
 
 ---
 

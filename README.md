@@ -27,7 +27,11 @@ AI agents may be able to:
 
 Agent-controlled behavior may be incorrect, compromised, or influenced by untrusted external content.
 
-AgentGuard is designed to place explicit security boundaries between those requests and the capabilities they use.
+Our [design goal](docs/DESIGN_PRINCIPLES.md#design-goal) is to give an Agent
+as much freedom as possible to solve a problem without trusting its behavior.
+For example, a host should be able to let an Agent investigate a failing test,
+try a fix and try again in a private copy while keeping the original project
+and host credentials out of reach.
 
 ---
 
@@ -172,6 +176,10 @@ The MVP will include:
 - structured audit events;
 - adversarial security tests.
 
+In the [Phase 3G trial](docs/PHASE_3.md), a Pi session repaired a small
+offline shell project without permission prompts. An independent test
+checked the returned file in fresh read-only sandboxes.
+
 Network Gateway and Model Gateway are later phases.
 
 ---
@@ -202,8 +210,8 @@ Development is incremental:
 Phase 0   Design Baseline
 Phase 1   Execution Core
 Phase 2   Workload + Linux Sandbox
-Phase 3   Tool Gateway MVP          <- Next up is 3D, task-scoped shell execution
-Phase 4   Model Gateway MVP
+Phase 3   Tool Gateway MVP          <- Verified on the Linux script fixture
+Phase 4   Model Gateway MVP         <- Next
 Phase 5   Network Gateway MVP
 Phase 6   Unified Policy Engine
 Phase 7   Unified Security Control Plane
@@ -254,11 +262,12 @@ workspaces retain files across commands. Attached projects default to
 read-only. [Phase 3C host tests](docs/PHASE_3C.md#host-verification) passed
 on 2026-12-19 for all three access modes, task isolation and cleanup.
 
-[Phase 3D](docs/ROADMAP.md#phase-3d--task-scoped-shell-execution) will let
-the trusted host enable a restricted shell for a managed task. The Agent
-can then choose commands based on earlier results. Each request gets an
-automatic decision. A denial ends that request without starting a Workload
-or asking for permission. Existing exact rules keep their current behavior.
+The host can also bind a managed task to an explicit shell rule. The
+[Pi integration](docs/PHASE_3.md#running-the-tests) exposes one shell tool.
+Each allowed call runs in a fresh Workload. Only staged workspace files
+persist. A denial starts no Workload and prompts nobody. A command defaults
+to 10 minutes with a 1-hour ceiling, configurable up to 24 hours. Task
+deadlines and call caps are opt-in. Native builds remain unverified.
 
 Phase 2 acceptance is complete on the tested Linux development host.
 On 2026-12-18 the installed Launcher and [Bootstrap](docs/BOOTSTRAP.md)
@@ -353,8 +362,8 @@ bin/agentguard run --timeout 30s --memory 512MiB --tasks 64 --cpu 0.5 \
 - `--on-guest-exit=wait|terminate` overrides what happens to background
   processes after the command exits (see `lifecycle` below).
 - `--unsafe-direct` runs the command on the host without isolation or cgroup
-  limits, for development only. The configured timeout and its 10-minute
-  ceiling still apply. A failed sandbox never falls back to this mode.
+  limits, for development only. The same per-command timeout and ceiling
+  apply to both modes. A failed sandbox never falls back to this mode.
 - Neither mode implicitly inherits host environment variables.
 - The sandbox CLI explicitly sets `Spec.Security.Isolation` to `restricted`.
   Runtime requires the trusted Linux Launcher and Bootstrap for this intent.
@@ -379,14 +388,14 @@ is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
 ```json
 {
   "limits": {
-    "max_timeout": "10m",
+    "max_timeout": "1h",
     "max_memory": "4GiB",
     "host_reserve": "1GiB",
     "max_tasks": 1024,
     "max_cpu": 2
   },
   "defaults": {
-    "timeout": "2m",
+    "timeout": "10m",
     "memory": "1GiB",
     "tasks": 256,
     "cpu": 1
@@ -405,7 +414,7 @@ is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_timeout` | `10m` | Longest a run may last before it is stopped. Cannot exceed 10m. |
+| `max_timeout` | `1h` | Longest duration a single command may request. The host can raise this up to `24h`. |
 | `max_memory` | `4GiB`, capped at effective memory minus `host_reserve` | Most memory a run may request. |
 | `host_reserve` | `1GiB` | Memory kept free for your agent and the OS. Minimum `512MiB`. |
 | `max_tasks` | `1024` | Most tasks a run may have at once. A task is a process **or a thread** (cgroup `pids.max`). Range `16`-`1024`. |
@@ -415,7 +424,7 @@ is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `timeout` | `2m` | Used when `run` has no `--timeout`. |
+| `timeout` | `10m` | Used when `run` has no `--timeout`. A lower `max_timeout` caps the built-in default. |
 | `memory` | `1GiB` | Used when `run` has no `--memory`. |
 | `tasks` | `256` | Used when `run` has no `--tasks`. |
 | `cpu` | `1` | Used when `run` has no `--cpu`. |
