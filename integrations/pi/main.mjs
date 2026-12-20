@@ -11,6 +11,7 @@ import { compile, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
 const accessModes = ["none", "read_only", "read_write"];
 const historyBytes = 1024 * 1024;
+const finalReplyTimeoutMs = 2000;
 const encode = frame => JSON.stringify(frame) + "\n";
 
 class SessionError extends Error {}
@@ -230,6 +231,35 @@ function boundHistory(agent, external) {
   });
 }
 
+// The helper has committed. A failed notification cannot roll it back.
+// Embedding hosts retain ownership of the stream and must discard it on
+// timeout. Bytes already handed to a Writable may still arrive later.
+async function writeDone(output, summary) {
+  let timer, fail;
+  try {
+    await new Promise((resolve, reject) => {
+      fail = () => reject(new SessionError("final_reply_failed"));
+      if (output.destroyed || output.writableEnded) return fail();
+      output.once("error", fail);
+      output.once("close", fail);
+      timer = setTimeout(() => reject(new SessionError("final_reply_timeout")), finalReplyTimeoutMs);
+      try {
+        output.write(encode({ done: summary }), error => {
+          // Writable may emit error immediately after its write callback.
+          if (error) setImmediate(fail);
+          else resolve();
+        });
+      } catch {
+        fail();
+      }
+    });
+  } finally {
+    clearTimeout(timer);
+    output.off("error", fail);
+    output.off("close", fail);
+  }
+}
+
 // Hosts may inject a Pi CredentialStore, including for OAuth-only providers.
 // The CLI uses Pi's default in-memory store and ambient provider configuration.
 export async function run(source, goal, path, args = [], {
@@ -262,10 +292,9 @@ export async function run(source, goal, path, args = [], {
   }
   function interrupt() {
     if (!closing) return abort();
-    // After finish the input pipe has closed. The wrapper may still be
-    // exporting files or unmounting the volume before publishing a result.
+    // The wrapper decides whether cancellation preceded its commit point.
+    // Its exit status remains authoritative even after this signal.
     if (child.exitCode === null && child.signalCode === null) {
-      failed = true;
       child.kill("SIGTERM");
     }
   }
@@ -322,15 +351,7 @@ export async function run(source, goal, path, args = [], {
     process.off("SIGTERM", interrupt);
   }
   if (failed || summary === undefined) throw new Error("session failed");
-  // The caller may have disconnected while the Gateway was draining.
-  await new Promise((resolve, reject) => {
-    output.once("error", reject);
-    output.write(encode({ done: summary }), error => {
-      if (error) return reject(error);
-      output.off("error", reject);
-      resolve();
-    });
-  });
+  await writeDone(output, summary);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -339,5 +360,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     const reason = error instanceof SessionError ? error.message : "pi_session_failed";
     // Best effort at shutdown. A closed or full pipe must not queue a write.
     try { writeSync(process.stderr.fd, encode({ type: "session_failed", reason })); } catch {}
+    // A pending stdout write keeps libuv alive even after the timer fires.
+    if (reason === "final_reply_timeout") process.exit(1);
   });
 }

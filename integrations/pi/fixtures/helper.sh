@@ -10,11 +10,13 @@ else
     printf '%s\n' '{"op":"ready","workspace_access":"read_only","default_timeout_s":600,"max_timeout_s":3600,"max_script_bytes":16344}'
 fi
 while IFS= read -r line; do
+    if [ "${2:-0}" = committed ]; then trap 'exit 0' TERM; fi
     printf '%s\n' "$line" >> "$1"
     case "$line" in
         '{"op":"cancel"}') exit 1 ;;
         '{"op":"finish"}')
             if [ "${2:-0}" = wait ]; then exec sleep 5; fi
+            if [ "${2:-0}" = committed ]; then sleep 1; exit 1; fi
             exit "${2:-0}"
             ;;
         *'"workspace_access":"read_write"'*)

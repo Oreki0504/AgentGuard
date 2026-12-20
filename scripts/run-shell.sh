@@ -36,6 +36,10 @@ volume=$tmp/workspace.ext2
 child=
 fuse_pid=
 staging=
+discard_stage() {
+	rm -f -- "$staging/result" "$staging/publish-before" || rc=1
+	rmdir -- "$staging" || rc=1
+}
 cleanup() {
 	rc=$?
 	trap - EXIT
@@ -56,18 +60,14 @@ cleanup() {
 	rmdir "$mount_dir" || rc=1
 	rm -f "$volume" || rc=1
 	rmdir "$tmp" || rc=1
-	# Link in the destination directory only after the volume was released.
+	# Keep the same PID for signals through the final check and link. Once
+	# the publisher takes over, its exit status is the commit outcome.
 	if [ -n "$staging" ]; then
+		trap 'discard_stage; exit 143' INT TERM
 		if [ "$rc" -eq 0 ]; then
-			# Never reset the export budget when the Go process exits.
-			IFS= read -r until_ns < "$staging/publish-before" &&
-				now_ns=$(date +%s%N) &&
-				[ "$now_ns" -lt "$until_ns" ] &&
-				[ "$rc" -eq 0 ] &&
-				ln -T -- "$staging/result" "$result" || rc=1
+			exec "$bin" publish-result "$staging" "$result" 2>&4 4>&-
 		fi
-		rm -f -- "$staging/result" "$staging/publish-before" || rc=1
-		rmdir -- "$staging" || rc=1
+		discard_stage
 	fi
 	exit "$rc"
 }

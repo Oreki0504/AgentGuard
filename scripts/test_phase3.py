@@ -16,7 +16,8 @@ else:
 
 
 def call_events(request, outcome, *lifecycle, decision="ALLOW"):
-    fields = dict(request_id=request, workspace_id="workspace", decision=decision)
+    fields = dict(request_id=request, task_id="session", subject_id="pi",
+                  workspace_id="ws-test", workspace_source="managed", decision=decision)
     yield dict(type="tool_decision", **fields)
     if lifecycle:
         fields["workload_id"] = "workload-" + request
@@ -27,7 +28,40 @@ def call_events(request, outcome, *lifecycle, decision="ALLOW"):
     yield dict(type="tool_completed", outcome=outcome, **fields)
 
 
+def successful_call(request):
+    return list(call_events(request, "succeeded", "preparing", "starting", "started", "cleanup_started", "finished"))
+
+
 class TraceTests(unittest.TestCase):
+    def test_reject_different_bindings_across_requests(self):
+        first, second = successful_call("a"), successful_call("b")
+        counts = dict(attempts=2, admitted=2)
+        phase3.check_trace([*first, *second], counts)
+        for key in ("workspace_id", "subject_id", "task_id"):
+            changed = [dict(e, **{key: "other"}) if "request_id" in e else e for e in second]
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                phase3.check_trace([*first, *changed], counts)
+
+    def test_reject_identity_changes_at_execution_or_completion(self):
+        good = successful_call("a")
+        for stage in ("tool_execution", "tool_completed"):
+            for key in ("subject_id", "task_id", "workspace_id", "request_id"):
+                events = [dict(e, **{key: "other"}) if e["type"] == stage else e for e in good]
+                with self.subTest(stage=stage, key=key), self.assertRaises(AssertionError):
+                    phase3.check_trace(events, dict(attempts=1, admitted=1))
+
+    def test_reject_overlapping_workloads_through_cleanup(self):
+        first, second = successful_call("a"), successful_call("b")
+        # Both traces look valid in isolation. Start the second Guest before
+        # cleanup, during cleanup, or just before the first request completes.
+        kinds = [e["type"] for e in first]
+        cleanup = kinds.index("workload_cleanup_started")
+        for stage in ("workload_cleanup_started", "workload_finished", "tool_completed"):
+            cut = kinds.index(stage)
+            events = [*first[:cut], *second[:cleanup], *first[cut:], *second[cleanup:]]
+            with self.subTest(stage=stage), self.assertRaises(AssertionError):
+                phase3.check_trace(events, dict(attempts=2, admitted=2))
+
     def test_one_pass_counts_admissions_even_before_allocation_or_start(self):
         events = [
             *call_events("a", "not_started", decision="DENY"),
@@ -53,8 +87,9 @@ class TraceTests(unittest.TestCase):
             phase3.check_trace([*events[:-1], failure], counts, disconnected=True)
 
     def test_reject_incomplete_or_extra_events_and_retained_resources(self):
-        good = list(call_events("a", "succeeded", "preparing", "starting", "started", "cleanup_started", "finished"))
+        good = successful_call("a")
         for events in (
+            [dict(e, subject_id="") if "request_id" in e else e for e in good],
             [e for e in good if e["type"] != "workload_started"],
             [e for e in good if e["type"] != "workload_cleanup_started"],
             [*good, dict(type="workload_started", workload_id="extra")],

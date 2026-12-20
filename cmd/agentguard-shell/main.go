@@ -26,22 +26,31 @@ const (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
-	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
-	stop()
-	os.Exit(code)
+	// Keep signal handling installed until process exit. Restoring SIGTERM
+	// after a successful link could turn a committed result into exit 143.
+	ctx, _ := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
+	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, log io.Writer) int {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sink := audit.NewStream(log, pipeTimeout, cancel)
-	reason := session(ctx, args, in, out, sink)
+	var reason string
+	if len(args) == 3 && args[0] == "publish-result" {
+		if err := publishStaged(ctx, args[1], args[2], os.Link); err != nil {
+			reason = "publication_failed"
+		}
+	} else {
+		reason = session(ctx, args, in, out, sink)
+	}
 	if reason != "" {
 		sink.Record(audit.Event{Time: time.Now(), Type: "session_failed", Reason: reason})
 	}
-	// No synchronous fallback. The log pipe itself may have stalled.
-	if err := sink.Close(); err != nil || reason != "" {
+	// Successful sessions already flushed all events before export. A late
+	// shutdown error cannot revoke a committed result.
+	_ = sink.Close()
+	if reason != "" {
 		return 1
 	}
 	return 0

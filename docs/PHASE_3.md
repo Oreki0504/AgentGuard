@@ -78,16 +78,33 @@ failing test sets `partial` even after a successful repair. Treat every
 returned name and byte as untrusted. The integration never applies edits
 to the checkout.
 
-A normal session requires an explicit finish. Disconnect, timeout of the
-session or malformed transport cancels the session. Export gets up to
-15 seconds after the task closes, shortened by any earlier session
-deadline. The helper checks cancellation during traversal and again after
-writing the staged file. The wrapper unmounts the workspace and checks the
-filesystem process and the same absolute cutoff before linking the result
-into the trusted output directory. The cutoff governs publication. It
-cannot interrupt a blocked kernel filesystem operation. The destination
-filesystem must support hard links. A new result never replaces an existing
-file. The host must separately budget for retained output and audit storage.
+### Result commit point
+
+An explicit `finish` requests publication. Before that, a disconnect,
+session timeout or malformed frame cancels the session. Export gets up
+to 15 seconds after task close, shortened by any earlier session deadline.
+The helper writes a private candidate and the absolute cutoff. The wrapper
+releases the workspace, waits for the filesystem process to exit successfully
+and uses `exec` to run the [Go publisher](../cmd/agentguard-shell/publish.go)
+under the same PID.
+
+The publisher checks cancellation and the current time immediately before
+one `os.Link` attempt. Entry to that attempt is the commit point. There is
+no external command between the final check and the filesystem operation.
+
+| Event | Owner path | Wrapper status |
+| --- | --- | --- |
+| Cancellation observed or cutoff reached before commit | Unchanged | Failure |
+| Link fails, including when the destination already exists | Unchanged | Failure |
+| Link succeeds, even with a late cancellation or deadline | Complete candidate | Success |
+
+The deadline limits when the publisher may begin committing. An in-flight
+kernel operation can finish later. The link makes the complete file visible
+atomically. Cleanup of private staging files cannot revoke a successful
+link or change its exit status. A crash or `SIGKILL` can prevent the caller
+from receiving that status. Inspect the unique destination before retrying
+in this case. Use a trusted filesystem supporting hard links and budget
+separately for retained output and audit storage.
 
 ## Running the tests
 
@@ -134,6 +151,14 @@ before each subsequent decision. A final line such as
 `{"done":"Verified the change."}` requests normal completion. Keep the
 connection open until Pi returns its final answer. Tool replies can include
 project data. Keep this channel separate from audit logs.
+
+Pi forwards cancellation during export and uses the wrapper exit status
+to decide whether publication succeeded. Only then does Pi write `done`.
+It allows two seconds for this final reply. A `final_reply_timeout` or
+`final_reply_failed` diagnostic means the result was already committed
+and delivery failed. The CLI exits with a failure status. An embedding
+host using `run` should discard a stalled output stream. The committed
+result remains available without replaying the task.
 
 For providers with ambient credentials, replace `--bridge` with
 `provider/model` and configure the trusted host. An embedding host can
@@ -187,6 +212,13 @@ startup, cleanup and a terminal event. The three successful runs left no
 sensitive markers in its temporary audit stream. It publishes no raw
 scripts, tool output or credentials in the audit record.
 
+The [trace checker](../scripts/phase3.py) processes events in arrival
+order. All tool events in a session must share the same subject, task
+and workspace IDs. Each request must finish before the next decision.
+The checker correlates Runtime events with the active Workload through
+cleanup and terminal status. [Regression tests](../scripts/test_phase3.py)
+exercise identity changes and overlapping Workloads using synthetic traces.
+
 The scripted suite passed on 1.47.4 with the corrected mount check and
 result handoff. It verified a denied write request with zero Workloads,
 a read-only retry, enforcement against an allowed read-only script, budget
@@ -213,6 +245,6 @@ The full delegated Go suite passed with two separately authorized tests
 skipped, `TestSandboxWorkloadLabelIntegration` and `TestBootstrapConfinedExec`.
 Neither policy was changed for these trials. The final host run included
 the protocol and result publication tests. The Go race suite, `go vet`
-and all 22 Pi adapter tests and 7 Python regressions also passed. The
+and all 25 Pi adapter tests and 10 Python regressions also passed. The
 [paired task-success experiment](ROADMAP.md#measuring-the-effect-on-task-success)
 remains separate.

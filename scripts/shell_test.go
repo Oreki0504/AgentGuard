@@ -12,7 +12,13 @@ import (
 // Exercise the publication ordering without mounting a filesystem or starting
 // a Workload. The fake unmount checks that the owner's file is still absent.
 func TestShellPublishesAfterCleanup(t *testing.T) {
-	for _, mode := range []string{"success", "failed-command", "failed-unmount", "failed-fuse", "existing", "expired", "no-cutoff", "canceled"} {
+	// Simulate the Workload and mount only. Execute the production publisher.
+	bin := filepath.Join(t.TempDir(), "agentguard-shell")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../cmd/agentguard-shell")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build helper: %v, %s", err, output)
+	}
+	for _, mode := range []string{"success", "failed-command", "failed-unmount", "failed-fuse", "existing", "expired", "no-cutoff", "bad-cutoff", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			write := func(name, src string) string {
@@ -30,13 +36,6 @@ touch "$STATE/mounted"
 while test -f "$STATE/mounted"; do sleep 0.01; done
 test "$MODE" != failed-fuse
 `)
-			write("date", `
-if [ "$MODE" = expired ] && [ ! -f "$STATE/mounted" ]; then
-	echo 8000000000000000000
-else
-	echo 1
-fi
-`)
 			write("fusermount3", `
 if [ "$MODE" != existing ] && [ -e "$RESULT" ]; then touch "$STATE/premature"; fi
 rm "$STATE/mounted"
@@ -44,9 +43,18 @@ if [ "$MODE" = canceled ]; then kill -TERM "$PPID"; fi
 test "$MODE" != failed-unmount
 `)
 			helper := write("fake-helper", `
+if [ "$1" = publish-result ]; then
+	exec "$PUBLISHER" "$@"
+fi
+umask 077
 while [ "$1" != --stage-dir ]; do shift; done
 printf candidate > "$2/result"
-if [ "$MODE" != no-cutoff ]; then echo 8000000000000000000 > "$2/publish-before"; fi
+case "$MODE" in
+	no-cutoff) ;;
+	bad-cutoff) echo invalid > "$2/publish-before" ;;
+	expired) echo 1 > "$2/publish-before" ;;
+	*) echo 8000000000000000000 > "$2/publish-before" ;;
+esac
 test "$MODE" != failed-command
 `)
 			result := filepath.Join(dir, "owner file")
@@ -58,7 +66,7 @@ test "$MODE" != failed-command
 			cmd := exec.CommandContext(t.Context(), "/bin/sh", "run-shell.sh", "--result", result)
 			cmd.WaitDelay = 5 * time.Second
 			cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "STATE=" + dir, "RESULT=" + result, "MODE=" + mode,
-				"AGENTGUARD_CGROUP_ROOT=" + dir, "AGENTGUARD_SHELL_BIN=" + helper, "AGENTGUARD_LAUNCHER=" + helper,
+				"PUBLISHER=" + bin, "AGENTGUARD_CGROUP_ROOT=" + dir, "AGENTGUARD_SHELL_BIN=" + helper, "AGENTGUARD_LAUNCHER=" + helper,
 				"AGENTGUARD_SHELL_SOURCE=" + dir, "FUSE2FS_BIN=" + fuse}
 			output, err := cmd.CombinedOutput()
 			if bytes.Contains(output, []byte(dir)) {

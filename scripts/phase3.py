@@ -25,55 +25,83 @@ def command(model, result, *flags):
     return [os.getenv("NODE", "node"), "integrations/pi/main.mjs", model, GOAL, *helper]
 
 
+def check_lifecycle(life, outcome):
+    assert life and life[0] == "workload_validating"
+    assert life.count("workload_finished") + life.count("workload_failed") == 1
+    if outcome in ("succeeded", "command_failed"):
+        assert life[-1] == "workload_finished" and "workload_started" in life
+    else:
+        assert outcome in ("runtime_failed", "timed_out", "canceled")
+        assert life[-1] == "workload_failed"
+    if "workload_rejected" in life:
+        # Runtime validation rejected the Workload before any allocation.
+        assert outcome == "runtime_failed"
+        assert life == ["workload_validating", "workload_rejected", "workload_failed"]
+        return
+    assert life.count("workload_cleanup_started") == 1 and "workload_cleanup_failed" not in life
+    if "workload_started" in life:
+        assert life.count("workload_started") == 1
+        assert life.index("workload_started") < life.index("workload_cleanup_started")
+
+
 def check_trace(events, result, *, disconnected=False):
-    """Look for extra executions as well as missing audit events."""
-    requests, workloads = {}, {}
-    for event in events:
-        if "request_id" in event:
-            requests.setdefault(event["request_id"], []).append(event)
-        if "workload_id" in event:
-            workloads.setdefault(event["workload_id"], []).append(event["type"])
-        elif "request_id" not in event:
-            assert disconnected and event["type"] == "session_failed"
-    assert len(requests) == result["attempts"]
+    """Check one bound shell session in stream order, including cleanup."""
+    requests, workloads = set(), set()
+    binding = decision = workload = None
     admitted = 0
+    life = []
     completed = []
-    for chain in requests.values():
-        decision, end = chain[0], chain[-1]
-        assert decision["type"] == "tool_decision" and end["type"] == "tool_completed"
-        assert decision["decision"] in ("ALLOW", "DENY")
-        assert all(e["decision"] == decision["decision"] for e in chain)
-        assert all(e["workspace_id"] == decision["workspace_id"] for e in chain)
-        assert not end.get("cleanup_failed") and not end.get("resources_retained")
-        completed.append(end)
-        # Admission consumes a call even if cancellation precedes allocation.
-        admitted += decision["decision"] == "ALLOW"
-        if end["outcome"] == "not_started":
-            assert len(chain) == 2
-            assert all("workload_id" not in e for e in chain)
+    for event in events:
+        kind = event["type"]
+        if kind == "session_failed":
+            assert disconnected and decision is None
+            assert "request_id" not in event and "workload_id" not in event
             continue
-        assert decision["decision"] == "ALLOW" and "workload_id" not in decision
-        assert len(chain) == 3 and chain[1]["type"] == "tool_execution"
-        wid = chain[1]["workload_id"]
-        assert wid and wid == end["workload_id"] and wid in workloads
-        life = workloads.pop(wid)
-        assert life[0] == "tool_execution" and life[-1] == "tool_completed"
-        assert life.count("workload_finished") + life.count("workload_failed") == 1
-        if end["outcome"] in ("succeeded", "command_failed"):
-            assert life[-2] == "workload_finished" and "workload_started" in life
+        if kind not in ("tool_decision", "tool_execution", "tool_completed"):
+            # Runtime events carry only the active Workload's ID.
+            assert workload and event.get("workload_id") == workload
+            assert "request_id" not in event
+            life.append(kind)
+            continue
+
+        identity = tuple(event.get(k) for k in ("subject_id", "task_id", "workspace_id"))
+        assert all(isinstance(value, str) and value for value in identity)
+        if binding is None:
+            binding = identity
+        assert identity == binding, "shell session binding changed"
+        request = event.get("request_id")
+        if kind == "tool_decision":
+            # The reference protocol serializes requests through tool_completed.
+            assert decision is None, "overlapping shell requests"
+            assert isinstance(request, str) and request and request not in requests
+            assert "workload_id" not in event and event["decision"] in ("ALLOW", "DENY")
+            requests.add(request)
+            decision = event
+            # Admission consumes a call even if cancellation precedes allocation.
+            admitted += event["decision"] == "ALLOW"
+            continue
+
+        assert decision is not None and request == decision["request_id"]
+        assert event["decision"] == decision["decision"]
+        if kind == "tool_execution":
+            assert workload is None and decision["decision"] == "ALLOW"
+            workload = event.get("workload_id")
+            assert isinstance(workload, str) and workload and workload not in workloads
+            workloads.add(workload)
+            life.clear()
+            continue
+
+        assert not event.get("cleanup_failed") and not event.get("resources_retained")
+        if workload is None:
+            assert event["outcome"] == "not_started" and "workload_id" not in event
         else:
-            assert end["outcome"] in ("runtime_failed", "timed_out", "canceled")
-            assert life[-2] == "workload_failed"
-        if "workload_rejected" in life:
-            # Runtime validation rejected the Workload before any allocation.
-            assert end["outcome"] == "runtime_failed"
-            assert life[1:-2] == ["workload_validating", "workload_rejected"]
-            continue
-        assert life.count("workload_cleanup_started") == 1 and "workload_cleanup_failed" not in life
-        if "workload_started" in life:
-            assert life.count("workload_started") == 1
-            assert life.index("workload_started") < life.index("workload_cleanup_started")
-    assert not workloads and admitted == result["admitted"]
+            assert event.get("workload_id") == workload
+            check_lifecycle(life, event["outcome"])
+        completed.append(event)
+        decision = workload = None
+
+    assert decision is None and len(requests) == result["attempts"]
+    assert admitted == result["admitted"]
     return completed
 
 

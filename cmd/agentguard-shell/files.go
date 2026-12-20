@@ -161,8 +161,7 @@ func writeResult(ctx context.Context, path string, inputs map[string][]byte, out
 	})
 }
 
-// The link is the commit point. Recheck after staging, including Close,
-// so a cancellation during the snapshot or encoding cannot publish it.
+// Stage and close all bytes before attempting to create the destination.
 func publish(ctx context.Context, path string, write func(io.Writer) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -175,8 +174,5 @@ func publish(ctx context.Context, path string, write func(io.Writer) error) erro
 	if err := errors.Join(write(f), f.Close()); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return os.Link(f.Name(), path)
+	return commitResult(ctx, f.Name(), path, os.Link)
 }

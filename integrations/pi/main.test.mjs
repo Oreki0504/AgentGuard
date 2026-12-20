@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -162,15 +162,59 @@ test("an unsuccessful Gateway close withholds the final answer", async t => {
   assert.deepEqual(frames(), [finish]);
 });
 
-test("host cancellation after finish still reaches the exporting helper", async t => {
-  const previous = new Set(process.listeners("SIGTERM"));
-  const { session, send, frames } = await start(t, "wait");
-  send({ done: "complete" });
-  for (let n = 0; n < 200 && !frames().length; n++) await delay(10);
-  assert.deepEqual(frames(), [finish]);
-  const interrupt = process.listeners("SIGTERM").find(fn => !previous.has(fn));
-  interrupt();
-  await assert.rejects(session);
+for (const stage of ["wait", "committed"]) {
+  test("the helper decides whether cancellation after finish wins during " + stage, async t => {
+    const previous = new Set(process.listeners("SIGTERM"));
+    const { session, send, frames, read } = await start(t, stage);
+    send({ done: "complete" });
+    for (let n = 0; n < 200 && !frames().length; n++) await delay(10);
+    assert.deepEqual(frames(), [finish]);
+    const interrupt = process.listeners("SIGTERM").find(fn => !previous.has(fn));
+    interrupt();
+    if (stage === "wait") {
+      await assert.rejects(session);
+    } else {
+      await session;
+      assert.deepEqual(await read(), { done: "complete" });
+    }
+  });
+}
+
+test("a failed final reply releases listeners and never retries the commit", async t => {
+  const f = fixture(t);
+  const models = builtinModels();
+  t.mock.method(models, "getAuth", async () => ({ auth: {} }));
+  t.mock.method(models, "streamSimple", model => response(model, [{ type: "text", text: "complete" }]));
+  const output = new Writable({
+    write(_chunk, _encoding, cb) { cb(new Error("private stream failure")); },
+  });
+  await assert.rejects(run("openai/gpt-5", "goal", "/bin/sh", [helper, f.log], { models, output }),
+    { message: "final_reply_failed" });
+  assert.deepEqual(f.frames(), [finish]);
+  assert.equal(output.listenerCount("error"), 0);
+  assert.equal(output.listenerCount("close"), 0);
+});
+
+test("the CLI exits when the final reply stalls in a full pipe", async t => {
+  const f = fixture(t);
+  let writes = 0;
+  const output = new Writable({
+    write(_chunk, _encoding, callback) {
+      if (++writes === 1) {
+        callback();
+        setImmediate(() => f.input.write('{"done":"private summary"}\n'));
+      }
+    },
+  });
+  const started = Date.now();
+  const session = run("--bridge", "goal", "/bin/sh", [helper, f.log], { ...f, output });
+  await assert.rejects(
+    session,
+    { message: "final_reply_timeout" },
+  );
+  assert.ok(Date.now() - started < 4000);
+  assert.equal(writes, 2);
+  assert.deepEqual(f.frames(), [finish]);
 });
 
 function response(model, content) {
