@@ -38,12 +38,13 @@ type Rule struct {
 }
 
 // StaticPolicy is operator-owned host configuration. Load it outside any
-// agent-writable workspace. New snapshots it. Empty Rules denies everything.
+// agent-writable workspace. New snapshots it. Empty rule sets deny everything.
 // WorkspaceRoot is the private storage parent for managed tasks.
 type StaticPolicy struct {
 	ID                 string
 	Version            string
 	Rules              []Rule
+	ShellRules         []ShellRule
 	WorkspaceRoot      string
 	MaxWorkspaceAccess workload.WorkspaceAccess
 }
@@ -93,6 +94,23 @@ func compilePolicy(p StaticPolicy) (StaticPolicy, error) {
 		}
 		out.Rules = append(out.Rules, rule)
 	}
+	out.ShellRules = nil
+	for i, rule := range p.ShellRules {
+		if err := rule.normalize(); err != nil {
+			return StaticPolicy{}, fmt.Errorf("shell rule %d: %w", i, err)
+		}
+		for _, exact := range out.Rules {
+			if exact.TaskID == rule.TaskID {
+				return StaticPolicy{}, fmt.Errorf("task cannot mix exact and shell rules")
+			}
+		}
+		for _, existing := range out.ShellRules {
+			if existing.TaskID == rule.TaskID {
+				return StaticPolicy{}, fmt.Errorf("duplicate shell task")
+			}
+		}
+		out.ShellRules = append(out.ShellRules, rule)
+	}
 	return out, nil
 }
 
@@ -104,7 +122,11 @@ func (p StaticPolicy) limit(r Rule, t *task) workload.WorkspaceAccess {
 // grants for this task before publishing its first binding.
 func (p StaticPolicy) taskSpecs(t *task) []workload.Spec {
 	var specs []workload.Spec
-	for _, r := range p.Rules {
+	rules := p.Rules
+	if t.shell != nil {
+		rules = []Rule{t.shell.rule.preflight()}
+	}
+	for _, r := range rules {
 		if r.TaskID != t.taskID {
 			continue
 		}
@@ -121,6 +143,9 @@ func (p StaticPolicy) taskSpecs(t *task) []workload.Spec {
 // decide is pure. In particular, previewing an access mode cannot provision a
 // workspace, open a host file, allocate a Workload or issue a grant.
 func decide(p StaticPolicy, t *task, req ToolRequest) (Evaluation, authorized) {
+	if t.shell != nil {
+		return Evaluation{Decision: Deny, Reason: "wrong_execution_mode"}, authorized{}
+	}
 	snap, err := snapshot(req)
 	if err != nil {
 		return Evaluation{Decision: Deny, Reason: "invalid_request"}, authorized{}

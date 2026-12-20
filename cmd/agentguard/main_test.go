@@ -98,7 +98,8 @@ func (f *fakeRuntime) Run(_ context.Context, w *workload.Workload) (runner.Resul
 }
 
 func (f *fakeRuntime) Baseline() agruntime.Baseline {
-	return agruntime.Baseline{MaxTimeout: 10 * time.Minute, MaxMemoryBytes: 4 << 30, MaxTasks: 1024, MaxCPUMilliCores: 2000}
+	limit, _ := agruntime.ResolveMaxTimeout(f.config.Baseline.MaxTimeout)
+	return agruntime.Baseline{MaxTimeout: limit, MaxMemoryBytes: 4 << 30, MaxTasks: 1024, MaxCPUMilliCores: 2000}
 }
 
 type cliHarness struct {
@@ -185,7 +186,7 @@ func TestRunSandboxesByDefault(t *testing.T) {
 		t.Fatalf("sandbox CLI omitted restricted security intent: %+v", h.rt.spec.Security)
 	}
 	r := h.rt.spec.Resources
-	if h.rt.spec.Timeout != 2*time.Minute || r.MemoryBytes != 1<<30 || r.MaxTasks != 256 || r.CPUMilliCores != 1000 {
+	if h.rt.spec.Timeout != 10*time.Minute || r.MemoryBytes != 1<<30 || r.MaxTasks != 256 || r.CPUMilliCores != 1000 {
 		t.Fatalf("built-in defaults not applied: %+v", h.rt.spec)
 	}
 }
@@ -226,7 +227,7 @@ func TestRunFlagsAndModes(t *testing.T) {
 	h = newHarness(t, hostWithMemory(8))
 	h.directDone = runner.Result{ExitCode: -1, Signal: 15}
 	code = run([]string{"run", "--unsafe-direct", "--", "/bin/true"}, h.deps)
-	if code != 143 || h.direct != 1 || h.runtimes != 0 || !strings.Contains(h.err.String(), "WARNING") || h.directReq.Timeout != 2*time.Minute {
+	if code != 143 || h.direct != 1 || h.runtimes != 0 || !strings.Contains(h.err.String(), "WARNING") || h.directReq.Timeout != 10*time.Minute {
 		t.Fatalf("code=%d direct=%d stderr=%q req=%+v", code, h.direct, h.err.String(), h.directReq)
 	}
 }
@@ -252,34 +253,52 @@ func TestRunRejectsInvalidCPU(t *testing.T) {
 	}
 }
 
-func TestUnsafeDirectTimeoutLimits(t *testing.T) {
+func TestRunTimeoutLimits(t *testing.T) {
 	for _, tc := range []struct {
-		limit, requested string
-		want             time.Duration // zero means rejection
+		limit, configured, requested string
+		want                         time.Duration // zero means rejection
 	}{
-		{"20m", "15m", 0},
-		{"20m", "1m", 0},
-		{"0s", "10m1s", 0},
-		{"10m", "10m", 10 * time.Minute},
-		{"30s", "31s", 0},
-		{"30s", "", 30 * time.Second},
+		{"0s", "0s", "1h", time.Hour},
+		{"0s", "0s", "1h1ns", 0},
+		{"0s", "0s", "0s", 0},
+		{"0s", "0s", "-1s", 0},
+		{"0s", "0s", "24h", 0},
+		{"24h", "0s", "24h", 24 * time.Hour},
+		{"24h1ns", "0s", "1m", 0},
+		{"20m", "15m", "", 15 * time.Minute},
+		{"20m", "15m", "1m", time.Minute},
+		{"20m", "21m", "1m", 0},
+		{"30s", "0s", "31s", 0},
+		{"30s", "0s", "", 30 * time.Second},
 	} {
-		h := newHarness(t, hostWithMemory(8))
 		path := filepath.Join(t.TempDir(), "config.json")
-		if err := os.WriteFile(path, []byte(`{"limits":{"max_timeout":"`+tc.limit+`"}}`), 0o600); err != nil {
+		body := `{"limits":{"max_timeout":"` + tc.limit + `"},"defaults":{"timeout":"` + tc.configured + `"}}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		args := []string{"run", "--unsafe-direct", "--config", path}
-		if tc.requested != "" {
-			args = append(args, "--timeout", tc.requested)
-		}
-		code := run(append(args, "--", "/bin/true"), h.deps)
-		if tc.want == 0 {
-			if code != exitUsage || h.direct != 0 || !strings.Contains(h.err.String(), "timeout") {
-				t.Errorf("limit=%s request=%s: code=%d direct=%d stderr=%q", tc.limit, tc.requested, code, h.direct, h.err.String())
+		for _, direct := range []bool{false, true} {
+			h := newHarness(t, hostWithMemory(8))
+			args := []string{"run", "--config", path}
+			if direct {
+				args = append(args, "--unsafe-direct")
 			}
-		} else if code != 0 || h.direct != 1 || h.directReq.Timeout != tc.want {
-			t.Errorf("limit=%s request=%s: code=%d timeout=%s stderr=%q", tc.limit, tc.requested, code, h.directReq.Timeout, h.err.String())
+			if tc.requested != "" {
+				args = append(args, "--timeout", tc.requested)
+			}
+			code := run(append(args, "--", "/bin/true"), h.deps)
+			if tc.want == 0 {
+				if code != exitUsage || h.direct+h.runtimes != 0 || !strings.Contains(h.err.String(), "timeout") {
+					t.Errorf("%+v direct=%v: code=%d stderr=%q", tc, direct, code, h.err.String())
+				}
+				continue
+			}
+			got := h.rt.spec.Timeout
+			if direct {
+				got = h.directReq.Timeout
+			}
+			if code != 0 || got != tc.want {
+				t.Errorf("%+v direct=%v: code=%d timeout=%s stderr=%q", tc, direct, code, got, h.err.String())
+			}
 		}
 	}
 }

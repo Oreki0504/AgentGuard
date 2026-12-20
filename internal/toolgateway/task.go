@@ -42,6 +42,7 @@ type task struct {
 	source, path, workspaceID string
 	maxAccess                 workload.WorkspaceAccess
 	workspace                 *agruntime.Workspace
+	shell                     *shellTask
 }
 
 // TaskOutput belongs only to trusted host code. Path locates retained managed
@@ -50,6 +51,8 @@ type TaskOutput struct {
 	WorkspaceID string
 	Path        string `json:"-"`
 	Partial     bool
+	Attempts    uint64
+	Admitted    uint64
 }
 
 // guestOutput masks literal workspace locations in diagnostics, including
@@ -68,7 +71,7 @@ func (t *task) guestOutput(text string) string {
 // BindTask creates a private managed directory on first use. Only the trusted
 // host may bind a verified caller and task, or retrieve the result at close.
 func (g *Gateway) BindTask(subjectID, taskID string) (Binding, error) {
-	return g.bind(subjectID, taskID, managed, "", workload.WorkspaceReadWrite)
+	return g.bind(subjectID, taskID, managed, "", workload.WorkspaceReadWrite, nil)
 }
 
 // AttachTask never substitutes managed storage for a missing project. The
@@ -86,12 +89,16 @@ func (g *Gateway) AttachTask(subjectID, taskID, path string, maxAccess workload.
 			return Binding{}, fmt.Errorf("attachment overlaps managed storage")
 		}
 	}
-	return g.bind(subjectID, taskID, attached, path, maxAccess)
+	return g.bind(subjectID, taskID, attached, path, maxAccess, nil)
 }
 
-func (g *Gateway) bind(subjectID, taskID, source, path string, limit workload.WorkspaceAccess) (Binding, error) {
+func (g *Gateway) bind(subjectID, taskID, source, path string, limit workload.WorkspaceAccess, opts *ShellTaskOptions) (Binding, error) {
 	if !g.ready() || !validID(subjectID) || !validID(taskID) {
 		return Binding{}, fmt.Errorf("invalid trusted binding")
+	}
+	shell, err := g.shellBinding(subjectID, taskID, opts)
+	if err != nil {
+		return Binding{}, err
 	}
 	g.mu.Lock()
 	t := g.tasks[taskID]
@@ -110,6 +117,9 @@ func (g *Gateway) bind(subjectID, taskID, source, path string, limit workload.Wo
 		return Binding{}, fmt.Errorf("previous workload cleanup incomplete")
 	}
 	if t.state == active {
+		if t.shell != nil || shell != nil {
+			return Binding{}, fmt.Errorf("shell task already bound")
+		}
 		if source != t.source || limit != t.maxAccess || (source == attached && path != t.path) {
 			return Binding{}, fmt.Errorf("conflicting task workspace")
 		}
@@ -122,17 +132,20 @@ func (g *Gateway) bind(subjectID, taskID, source, path string, limit workload.Wo
 		return Binding{}, fmt.Errorf("task is closing or closed")
 	}
 	t.workspaceID = "ws-" + rand.Text()
-	t.source, t.maxAccess = source, limit
-	var err error
+	t.source, t.maxAccess, t.shell = source, limit, shell
 	if source == managed {
-		err = g.provision(t)
+		err = g.provision(t, opts)
 	} else {
 		err = g.openWorkspace(t, path, nil)
 	}
 	if err != nil {
 		return Binding{}, err
 	}
-	t.ctx, t.cancel = context.WithCancel(context.Background())
+	if shell != nil && !shell.deadline.IsZero() {
+		t.ctx, t.cancel = context.WithDeadline(context.Background(), shell.deadline)
+	} else {
+		t.ctx, t.cancel = context.WithCancel(context.Background())
+	}
 	t.state = active
 	return b, nil
 }
@@ -146,7 +159,7 @@ func (g *Gateway) openWorkspace(t *task, path string, created os.FileInfo) error
 		return errors.Join(fmt.Errorf("managed workspace changed during creation"), ws.Close())
 	}
 	if g.check != nil {
-		if err := g.check(g.policy.taskSpecs(t), newWorkloadID(), ws); err != nil {
+		if err := g.check(g.policy.taskSpecs(t), sampleWorkloadID, ws); err != nil {
 			return errors.Join(fmt.Errorf("incompatible task workspace: %w", err), ws.Close())
 		}
 	}
@@ -176,20 +189,36 @@ func (g *Gateway) acquire(b Binding, execute bool) *task {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.state != active || t.cleanupFailed {
+	// A shell task with failed cleanup is still bound until close. Meter
+	// its rejected calls and correlate their audit records to this task.
+	if t.state != active || t.cleanupFailed && (!execute || t.shell == nil) {
 		return nil
 	}
 	if execute {
 		t.running.Add(1)
+		if t.shell != nil {
+			t.shell.attempts++
+		}
 	}
 	return t
 }
 
+// Seal admission before reporting the failure. Other exact commands may
+// already be using this workspace, so signal them to stop as well.
+func (t *task) failCleanup() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cleanupFailed = true
+	t.cancel()
+}
+
 func (t *task) release(result ToolResult) {
-	if result.Decision == Allow && result.Outcome != Succeeded {
+	if result.Decision == Allow {
 		t.mu.Lock()
-		t.partial = true
-		t.cleanupFailed = t.cleanupFailed || result.Outcome == CleanupFailed
+		if t.shell != nil {
+			t.shell.busy = false
+		}
+		t.partial = t.partial || result.Outcome != Succeeded
 		t.mu.Unlock()
 	}
 	t.running.Done()
@@ -221,13 +250,20 @@ func (g *Gateway) finishTask(b Binding, cancel bool) (TaskOutput, error) {
 		t.cancel()
 	}
 	t.running.Wait()
+	expired := t.ctx.Err() == context.DeadlineExceeded
 	t.cancel()
-	out := TaskOutput{WorkspaceID: t.workspaceID, Partial: cancel || t.partial}
+	out := TaskOutput{WorkspaceID: t.workspaceID, Partial: cancel || expired || t.partial}
+	if t.shell != nil {
+		out.Attempts, out.Admitted = t.shell.attempts, t.shell.admitted
+	}
 	var err error
 	if t.cleanupFailed {
 		err = fmt.Errorf("workload cleanup could not be confirmed")
 	} else if t.source == managed {
 		err = t.workspace.Check()
+		if err == nil && t.shell != nil {
+			err = g.checkShellStorage(t)
+		}
 		if err == nil {
 			out.Path = t.path
 		}

@@ -456,6 +456,58 @@ func TestWorkspaceCleanupFailureWithholdsOutput(t *testing.T) {
 	}
 }
 
+func TestCleanupFailureStopsConcurrentWorkBeforeCompletionAudit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, _ := testWorkspaceGateway(t, workspaceTestPolicy(t))
+		b := bindTestTask(t, g, "agent-1", "task-1")
+		started, reporting, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		g.audit = audit.SinkFunc(func(e audit.Event) {
+			if e.Type == audit.EventToolCompleted && e.Outcome == string(CleanupFailed) {
+				close(reporting)
+				<-resume
+			}
+		})
+		calls := 0
+		g.run = func(ctx context.Context, w *workload.Workload, _ *agruntime.Workspace) (runner.Result, error) {
+			calls++
+			switch calls {
+			case 1:
+				close(started)
+				<-ctx.Done()
+				complete(t, w, true)
+				return runner.Result{Canceled: true}, ctx.Err()
+			case 2:
+				complete(t, w, true)
+				return runner.Result{ResourcesRetained: true}, nil
+			default:
+				complete(t, w, false)
+				return runner.Result{}, nil
+			}
+		}
+		var running, failed ToolResult
+		go func() { running = g.Execute(t.Context(), b, testRequest()) }()
+		<-started
+		go func() { failed = g.Execute(t.Context(), b, testRequest()) }()
+		<-reporting
+		synctest.Wait()
+		if running.Outcome != Canceled {
+			t.Errorf("concurrent command still running: %+v", running)
+		}
+		if _, err := g.BindTask("agent-1", "task-1"); err == nil {
+			t.Error("rebound while reporting failed cleanup")
+		}
+		if got := g.Execute(t.Context(), b, testRequest()); got.Decision != Deny || got.WorkloadID != "" || calls != 2 {
+			t.Errorf("admitted while reporting failed cleanup: %+v", got)
+		}
+		close(resume)
+		output, err := g.CancelTask(b)
+		synctest.Wait()
+		if failed.Outcome != CleanupFailed || err == nil || !output.Partial || output.Path != "" {
+			t.Fatalf("failed=%+v output=%+v err=%v", failed, output, err)
+		}
+	})
+}
+
 func TestWorkspaceRollbackRetainsReplacement(t *testing.T) {
 	p := workspaceTestPolicy(t)
 	g, _ := testWorkspaceGateway(t, p)

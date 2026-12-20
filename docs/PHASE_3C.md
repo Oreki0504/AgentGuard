@@ -11,7 +11,7 @@ the same bytes. Once the task ends, the user can still retrieve the file.
 A separate task starts with an empty directory.
 
 The Gateway uses the restricted sandbox and static command authorization.
-Human review belongs to 3D.
+An unmatched command receives `DENY`.
 
 ## 3C.1 — Give each task a workspace
 
@@ -64,7 +64,7 @@ An authorized command can run with reduced access even on a writable project.
 | `read_write` | Read and change task files within the approved workspace. Other restrictions remain in force. |
 
 1. **Tool Gateway.** Validate the binding and the full 3B command tuple. Snapshot the request. Resolve an omitted mode from trusted defaults bounded by the matching rule and host configuration. When a rule grants only command execution, the implicit workspace mode is `none`. Reject unknown capabilities and access modes.
-2. **Static authorization.** The effective ceiling is the lowest of the operator, matched rule and task binding maxima. Omitted policy or rule maxima grant `none`. Use the order `none < read_only < read_write`. Preserve an explicitly requested lower mode. Deny an explicit request above the ceiling before creating a Workload. No prompt in 3C.
+2. **Static authorization.** The effective ceiling is the lowest of the operator, matched rule and task binding maxima. Omitted policy or rule maxima grant `none`. Use the order `none < read_only < read_write`. Preserve an explicitly requested lower mode. Deny an explicit request above the ceiling before creating a Workload.
 3. **WorkloadSpec.** Carry the authorized access as a platform-neutral constraint. Resolve the workspace identity through trusted task state. The Agent cannot supply mount flags, host paths or an authorization result.
 4. **Runtime.** Validate the same mapping during policy checks and launch. Build a fresh mount list for each Workload. Never mutate the Runtime's shared sandbox configuration. Verify the effective mount before Guest execution. Reject unsafe overlap with other writable mappings, including scratch. Fail closed if a required source is missing, replaced or cannot be mounted with the approved mode.
 5. **Audit.** Correlate task, request, subject, policy version, logical workspace ID, source, requested mode, granted mode and enforcement outcome. Record a Workload ID only when allocated. Distinguish denial from an allowed command whose attempted write failed. Omit host paths, file contents and secrets.
@@ -148,8 +148,11 @@ systemd-run --user --scope -p Delegate=yes -- sh scripts/test-integration.sh \
 
 ## Handoff
 
-3D adds trusted human review for uncovered requests within the approval
-boundary. Bind grants to the workspace identity and requested access along
-with the 3B command, caller, task, effective limits and policy version.
-3E verifies the complete approval, execution and cleanup lifecycle. The
-unified Policy Engine still follows acceptance of all three Gateway MVPs.
+[Phase 3D](ROADMAP.md#phase-3d--task-scoped-shell-execution) builds on the
+managed workspace and per-request access checks. A separate operator rule
+will enable dynamic scripts for a bound task. Exact rules keep their
+current semantics. Every request still receives `ALLOW` or `DENY`.
+
+Task budgets and offline tools (3E) precede the Pi adapter (3F) and a real
+Agent repair task (3G). The unified Policy Engine still follows acceptance
+of all three Gateway MVPs.

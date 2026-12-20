@@ -48,11 +48,17 @@ type Event struct {
 	Decision      string `json:"decision,omitempty"`
 	Outcome       string `json:"outcome,omitempty"`
 
+	CleanupFailed     bool `json:"cleanup_failed,omitempty"`
+	ResourcesRetained bool `json:"resources_retained,omitempty"`
+
 	PID    int    `json:"pid,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	Detail string `json:"detail,omitempty"`
 }
 
+// Sink receives events synchronously, including from runtime cleanup hooks.
+// Record must be safe for concurrent calls and must not block those hooks.
+// Use NewStream for bounded, asynchronous JSON output.
 type Sink interface {
 	Record(Event)
 }

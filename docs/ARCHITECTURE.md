@@ -315,6 +315,34 @@ Runtime receives the trusted directory handle separately and verifies its
 identity before use. Each launch has its own mount list. Closing seals task
 admission and waits for cleanup before releasing the handle.
 
+### Task-scoped execution
+
+In [3D](ROADMAP.md#phase-3d--task-scoped-shell-execution), the trusted host
+selects one mode when it binds the task. Existing tasks keep exact command
+matching. A separate rule can enable a restricted shell for a managed task.
+The binding fixes the owner, policy version, workspace and permitted limits.
+An unmatched exact command always ends in `DENY`.
+
+The Agent supplies a script and may request workspace access and a timeout. The
+Gateway constructs the invocation using the configured shell, guest working
+directory and environment. It checks each request against the binding and
+policy, then validates the final spec before allocating a Workload. Only
+`ALLOW` can reach restricted execution. The caller cannot widen the binding.
+
+In [3E](ROADMAP.md#phase-3e--task-budgets-and-offline-development-tools),
+the host supplies quota-backed storage and a read-only tool set. It may
+bind an absolute task deadline or a call cap independently. The Tool Gateway
+meters attempts, serializes execution through cleanup and enforces any
+[configured task budgets](TOOL_GATEWAY.md#shell-task-limits-in-3e). Runtime
+enforces the timeout and resource limits on every Workload even when the
+task has neither optional budget.
+
+The [Pi adapter](PHASE_3.md) keeps the binding on the host and forwards tool calls.
+The host owns the Agent session, cancellation and spending policy. When it
+sets a deadline for the entire session, it must also stop model calls at
+that deadline. The Tool Gateway can only stop the work it controls.
+Phase 4 moves provider request and token accounting into the Model Gateway.
+
 ---
 
 ## 9. Network Gateway
@@ -549,7 +577,7 @@ Defaults are implementation-provided values used when policy does not specify a 
 Example:
 
 ```text
-default timeout = 30s
+default timeout = 10m
 ```
 
 Defaults may be overridden by policy when allowed.
@@ -576,7 +604,7 @@ The Runtime enforces the baseline in code (`internal/runtime/baseline.go`):
   `pid_max` and `threads-max`.
 - **Mandatory per-run limits.** Every Spec needs a timeout, memory, task
   (processes plus threads) and CPU limit within the configured ceilings:
-  `max_timeout` (default and hard maximum 10m), `max_memory` (default
+  `max_timeout` (default 1h, configurable up to 24h), `max_memory` (default
   `min(4 GiB, effective memory - host_reserve)`), `max_tasks` (16-1024),
   `max_cpu` (effective CPUs). Ceilings the host cannot honor are errors and
   are never silently lowered.
@@ -777,6 +805,35 @@ inside a delegated systemd scope.
 The separately built Bootstrap test probe exercises confined exec-observer
 failures. Its helper entry points exist only in the Go test binary; its AppArmor
 attachment is generated from the production policy.
+
+### Offline development and native builds
+
+The [offline project](PHASE_3.md) uses the existing launch path.
+The approved shell reads a project script
+from `/workspace` as input. The `noexec` mount still permits the shell to
+read and interpret the script. Edits to the bound workspace persist. Each
+call starts a new shell with its own `/tmp` and the host-configured working
+directory and environment.
+
+Two separate constraints matter when expanding the tool set.
+
+- **Supplying tools.** The default [shell files](../internal/runtime/sandbox/linux/tools.go)
+  include only dash, its loader and libc. The [offline tool set](../internal/runtime/sandbox/linux/offline.go)
+  adds 14 read-only BusyBox mappings. The [launcher config](../internal/runtime/sandbox/linux/config.go)
+  accepts at most 32 files. The [rootfs builder](../internal/runtime/sandbox/linux/rootfs.go)
+  copies up to 32 MiB per file into a 64 MiB root. A full toolchain needs
+  a separate plan for provisioning read-only files within resource limits.
+- **Running build output.** A command such as `go test` needs to execute a
+  newly built binary. The current mount checks enforce `noexec` on `/tmp`
+  and `/workspace`. The [workload AppArmor profile](../contrib/apparmor/agentguard-launcher)
+  grants execution under `/bin`. One option to evaluate is a dedicated,
+  size-limited build directory that disappears with the Workload. Allowing
+  execution from a writable directory would change the current security
+  boundary. Review that change explicitly and test the mount checks,
+  AppArmor rules and installed Bootstrap and seccomp policy together.
+
+Keep the existing workspace and temporary mount protections for the
+script project. Native builds remain unverified.
 
 ---
 

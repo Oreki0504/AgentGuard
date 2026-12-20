@@ -2,7 +2,26 @@
 
 > These principles guide implementation decisions across AgentGuard.
 >
-> They define stable engineering and security rules, not component architecture or implementation order.
+> They define the goals and security rules that apply across components.
+
+## Design goal
+
+**How much freedom can we give an Agent to solve a problem without trusting
+its behavior?**
+
+- **Maximum autonomy within explicit boundaries.** The trusted host sets
+  the task's permissions. Within those bounds the Agent chooses its approach,
+  learns from failures and tries again without asking for permission.
+- **Security independent of model behavior.** Enforce the same limits even
+  if the model ignores every instruction. Keep credentials, policy and
+  enforcement outside the Agent's control.
+- **Minimal interference with problem-solving.** Tell the Agent what its
+  tools do and what happened when it used them. Leave the sequence of steps
+  up to the Agent.
+
+For each proposed restriction, ask what it protects, which useful actions
+it prevents and whether a less restrictive design provides the same
+protection. Verify the boundary and [measure its effect on task success](ROADMAP.md#measuring-the-effect-on-task-success).
 
 ---
 
