@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Oreki0504/AgentGuard/internal/audit"
+	"github.com/Oreki0504/AgentGuard/internal/networkgateway"
 	agruntime "github.com/Oreki0504/AgentGuard/internal/runtime"
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
 	"github.com/Oreki0504/AgentGuard/internal/toolgateway"
@@ -30,6 +31,7 @@ type binding struct {
 	task        Sandbox
 	tools       *agruntime.GoToolchain
 	sink        audit.Sink
+	network     *networkgateway.Gateway
 }
 
 // The native path binds the Tool Gateway in-process. No user script is ever
@@ -39,13 +41,17 @@ func bindSandbox(ctx context.Context, b binding) (_ *session, err error) {
 	if err != nil {
 		return nil, err
 	}
+	if b.network != nil {
+		const ca = "/etc/ssl/certs/ca-certificates.crt"
+		files = append(files, linux.File{Source: ca, Target: ca})
+	}
 	if err := linux.CheckTaskFiles(files); err != nil {
 		return nil, err
 	}
 	rt, err := agruntime.New(agruntime.Config{
 		CgroupRoot: b.task.CgroupRoot, Audit: b.sink,
 		Sandbox: &agruntime.SandboxConfig{
-			Launcher: b.task.Launcher, RootfsBase: "/tmp",
+			Network: b.network, Launcher: b.task.Launcher, RootfsBase: "/tmp",
 			StartupTimeout: b.task.StartupTimeout, Files: files,
 		},
 	})
@@ -128,6 +134,7 @@ go test -count=1 -v ./...
 // provider. Require output from both the built program and the test process.
 func qualify(ctx context.Context, b binding, o *output) (time.Duration, error) {
 	start := time.Now()
+	b.network = nil
 	b.directories = nil
 	b.task.MaxShellCalls = 1
 	b.access = workload.WorkspaceReadOnly

@@ -12,16 +12,23 @@ import (
 // The Bootstrap source is pinned by Runtime and checked against the installed
 // image before namespace rootfs preparation. No direct-Guest layout is exposed.
 func prepareBootstrapRootfs(c Config, sources []*os.File, bootstrap *os.File) error {
+	return prepareProfileRootfs(c, sources, bootstrap, nil)
+}
+
+func prepareProfileRootfs(c Config, sources []*os.File, bootstrap *os.File, relay *loopbackRelay) error {
 	if bootstrap == nil {
 		return fmt.Errorf("missing trusted bootstrap")
 	}
 	if err := validateBootstrapConfig(c); err != nil {
 		return err
 	}
-	return prepareRootfsLayout(c, sources, bootstrap)
+	if c.Controlled != (relay != nil) {
+		return errors.New("wrong network profile")
+	}
+	return prepareRootfsLayout(c, sources, bootstrap, relay)
 }
 
-func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File) error {
+func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File, relay *loopbackRelay) error {
 	directories := c.directories()
 	if len(sources) != len(c.Files)+len(directories) {
 		return fmt.Errorf("incorrect source descriptor count")
@@ -57,6 +64,11 @@ func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File) error
 		}
 		if err := mountBootstrapWritableAreas(c); err != nil {
 			return err
+		}
+		if relay != nil {
+			if err := relay.prepare(c.Rootfs); err != nil {
+				return err
+			}
 		}
 	}
 	for i, file := range c.Files {

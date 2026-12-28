@@ -4,6 +4,7 @@ package linux
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -22,9 +23,12 @@ const (
 	MinTerminationGrace = 100 * time.Millisecond
 	MaxTerminationGrace = 10 * time.Second
 
-	goRootTarget  = "/opt/go"
-	goCacheTarget = "/cache/go"
-	goBuildTarget = "/build"
+	goRootTarget     = "/opt/go"
+	goCacheTarget    = "/cache/go"
+	goBuildTarget    = "/build"
+	ProxyConnections = 16
+	ProxyActivate    = 1
+	ProxyAddress     = "127.0.0.1:18080"
 )
 
 // BindMount and File are operator-authorized host exposures, never request
@@ -54,6 +58,10 @@ type Config struct {
 	// Both paths are supplied by the trusted Runtime or both absent. They
 	// have dedicated descriptor slots and fixed destinations and modes.
 	GoRoot, GoCache string
+	// The host supplies the pinned per-Workload socket out of band. Only
+	// the mode bit is serialized. Never pass a host socket path to the guest.
+	Controlled bool
+	ProxyPin   *os.File `json:"-"`
 	// OnGuestExit is "wait" (drain descendants) or "terminate".
 	OnGuestExit string
 	// TerminationGrace is the SIGTERM-to-SIGKILL delay PID1 uses under the

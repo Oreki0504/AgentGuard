@@ -14,6 +14,7 @@ import (
 	"github.com/Oreki0504/AgentGuard/internal/agent"
 	"github.com/Oreki0504/AgentGuard/internal/audit"
 	"github.com/Oreki0504/AgentGuard/internal/modelgateway"
+	"github.com/Oreki0504/AgentGuard/internal/networkgateway"
 	"github.com/Oreki0504/AgentGuard/internal/project"
 	agruntime "github.com/Oreki0504/AgentGuard/internal/runtime"
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
@@ -33,6 +34,7 @@ type Sandbox struct {
 	ShellTimeout                           time.Duration
 	ReadOnly                               bool
 	Network                                string
+	Allow                                  []string
 	MaxShellCalls                          uint64
 }
 
@@ -102,7 +104,16 @@ func (c Config) validate() error {
 	if c.StartupTimeout < 0 || c.StartupTimeout > linux.MaxStartupTimeout {
 		return errors.New("invalid workload startup timeout")
 	}
-	if c.Network != "disabled" {
+	switch c.Network {
+	case "disabled":
+		if len(c.Allow) != 0 {
+			return errors.New("destinations require --network controlled")
+		}
+	case "controlled":
+		if len(c.Allow) == 0 {
+			return errors.New("controlled mode requires at least one approved host and port")
+		}
+	default:
 		return errors.New("unknown network mode")
 	}
 	if c.Timeout <= 0 || c.ContextWindow < 0 || len(c.Selections) == 0 ||
@@ -200,6 +211,14 @@ func run(parent context.Context, c Config, bind binder) (Report, error) {
 }
 
 func (r *Report) perform(ctx context.Context, c Config, o *output, a taskAudit, start time.Time, bind binder) (err error) {
+	var network *networkgateway.Gateway
+	if c.Network == "controlled" {
+		network, err = networkgateway.New(r.TaskID, r.SubjectID, c.Allow, a)
+		if err != nil {
+			r.fail("invalid_network_binding")
+			return err
+		}
+	}
 	until, _ := ctx.Deadline()
 	var model *modelgateway.Gateway
 	if len(c.Scripts) == 0 {
@@ -257,6 +276,7 @@ func (r *Report) perform(ctx context.Context, c Config, o *output, a taskAudit, 
 		r.fail("audit_failed")
 		return err
 	}
+	b.network = network
 	s, err := bind(ctx, b)
 	if err != nil {
 		r.fail("sandbox_unavailable")
@@ -326,6 +346,9 @@ func (r *Report) drive(ctx context.Context, c Config, o *output, a taskAudit, st
 			timeout = agruntime.DefaultTimeout
 		}
 		info := fmt.Sprintf("Workspace access: %s. Script limit: %d bytes. Default command timeout: %s. Workload networking is %s.", r.Access, s.scriptLimit, timeout, c.Network)
+		if c.Network == "controlled" {
+			info += " Only proxy-aware clients can reach the approved destinations: " + strings.Join(c.Allow, ", ") + "."
+		}
 		if c.Profile == Go {
 			info += " An offline Go toolchain is available. The build cache starts empty and persists during this task. Cold builds can be slow. Use /build for executable output. The workspace is noexec. Workspace access none is unavailable."
 		}

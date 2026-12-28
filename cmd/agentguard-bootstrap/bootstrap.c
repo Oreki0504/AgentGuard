@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/magic.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <seccomp.h>
 #include <stdint.h>
@@ -27,6 +28,7 @@
 #define HEADER_SIZE 24
 #define PROFILE_SHELL 0
 #define PROFILE_GO 1
+#define PROFILE_CONTROLLED 2
 
 struct config {
     char data[MAX_CONFIG];
@@ -92,7 +94,7 @@ static void parse_config(struct config *c, size_t n)
     require(be32(header + 8) == n - HEADER_SIZE && argc > 0 &&
             argc <= MAX_STRINGS && envc <= MAX_STRINGS, "config bounds");
     c->profile = be32(header + 20);
-    require((c->profile & ~PROFILE_GO) == 0, "config profile");
+    require((c->profile & ~(PROFILE_GO | PROFILE_CONTROLLED)) == 0, "config profile");
     char *cursor = c->data + HEADER_SIZE;
     const char *end = c->data + n;
     c->cwd = take_string(&cursor, end);
@@ -315,7 +317,7 @@ static scmp_filter_ctx prepare_filter(uint32_t profile)
             "filter architecture action");
     /* Initial amd64 shell/Go policy. Filesystem authority comes from mounts and
      * AppArmor. Full confined Shell/Go acceptance is a separate integration gate.
-     * No networking, ptrace, mount, BPF, keyring, namespace, or policy mutation. */
+     * No ptrace, mount, BPF, keyring, namespace, or policy mutation. */
     const int calls[] = {
         SCMP_SYS(read), SCMP_SYS(write), SCMP_SYS(readv), SCMP_SYS(writev),
         SCMP_SYS(pread64), SCMP_SYS(pwrite64), SCMP_SYS(close), SCMP_SYS(close_range),
@@ -360,6 +362,25 @@ static scmp_filter_ctx prepare_filter(uint32_t profile)
     }
     const unsigned long namespaces = CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET |
         CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWTIME;
+    if (profile & PROFILE_CONTROLLED) {
+        /* No AF_UNIX, UDP, raw sockets, bind or listen. Only loopback is up
+         * in this network namespace. Host authorization is per connection. */
+        const int protocols[] = {0, IPPROTO_TCP};
+        for (size_t i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
+            require(seccomp_rule_add(filter, SCMP_ACT_ALLOW, SCMP_SYS(socket), 3,
+                    SCMP_A0(SCMP_CMP_EQ, AF_INET),
+                    SCMP_A1(SCMP_CMP_MASKED_EQ, ~(uint64_t)(SOCK_CLOEXEC | SOCK_NONBLOCK), SOCK_STREAM),
+                    SCMP_A2(SCMP_CMP_EQ, protocols[i])) == 0, "filter TCP socket");
+        }
+        const int client_calls[] = {SCMP_SYS(connect), SCMP_SYS(getsockname),
+            SCMP_SYS(getpeername), SCMP_SYS(shutdown), SCMP_SYS(sendto), SCMP_SYS(recvfrom)};
+        for (size_t i = 0; i < sizeof(client_calls) / sizeof(client_calls[0]); i++)
+            require(seccomp_rule_add(filter, SCMP_ACT_ALLOW, client_calls[i], 0) == 0,
+                    "filter TCP client");
+        require(seccomp_rule_add(filter, SCMP_ACT_ALLOW, SCMP_SYS(getsockopt), 2,
+                SCMP_A1(SCMP_CMP_EQ, SOL_SOCKET), SCMP_A2(SCMP_CMP_EQ, SO_ERROR)) == 0,
+                "filter connect completion");
+    }
     require(seccomp_rule_add(filter, SCMP_ACT_ALLOW, SCMP_SYS(clone), 1,
             SCMP_A0(SCMP_CMP_MASKED_EQ, namespaces | CLONE_PTRACE | CLONE_UNTRACED, 0)) == 0,
             "filter clone");

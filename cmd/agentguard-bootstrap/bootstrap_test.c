@@ -203,6 +203,21 @@ static void go_locks(void)
     assert(syscall(SYS_socket, AF_UNIX, SOCK_STREAM, 0) == -1 && errno == EPERM);
     assert(close(fd) == 0);
 }
+static void controlled_client(void)
+{
+    put32(input.data + 20, PROFILE_GO | PROFILE_CONTROLLED);
+    parse();
+    install_filter(prepare_filter(input.profile));
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
+    assert(s >= 0);
+    assert(listen(s, 1) == -1 && errno == EPERM);
+    assert(bind(s, NULL, 0) == -1 && errno == EPERM);
+    assert(close(s) == 0);
+    assert(socket(AF_UNIX, SOCK_STREAM, 0) == -1 && errno == EPERM);
+    assert(socket(AF_INET, SOCK_DGRAM, 0) == -1 && errno == EPERM);
+    assert(socket(AF_INET, SOCK_RAW, 0) == -1 && errno == EPERM);
+    assert(socket(AF_INET6, SOCK_STREAM, 0) == -1 && errno == EPERM);
+}
 static void denied_syscalls(void)
 {
     /* Prove this process can make the control syscall before our filter; an
@@ -258,7 +273,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) assert(!clean_path(bad[i]));
     make_input(); run("valid config", valid_input, 0);
     input.data[7] = 1; run("obsolete version", parse, 125);
-    make_input(); put32(input.data + 20, 2); run("unknown profile", parse, 125);
+    make_input(); put32(input.data + 20, 4); run("unknown profile", parse, 125);
     make_input(); input_size--; run("truncated frame", parse, 125);
     make_input(); put32(input.data + 12, UINT32_MAX); run("argument overflow", parse, 125);
     make_input(); put32(input.data + 16, UINT32_MAX); run("environment overflow", parse, 125);
@@ -305,6 +320,7 @@ int main(int argc, char **argv)
     fault = 0;
     run("default deny and constrained rules", denied_syscalls, 0);
     make_input(); run("Go profile allows advisory locks and keeps sockets denied", go_locks, 0);
+    make_input(); run("controlled TCP clients only", controlled_client, 0);
     run("shell and child exec", shell_guest, 0);
     run("Go threads and Go/shell child exec", go_process, 0);
     run("failed exec", bad_exec, 125);

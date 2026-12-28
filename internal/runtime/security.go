@@ -23,6 +23,15 @@ func (r *Runtime) mapSecurity(intent workload.SecuritySpec) (*SandboxConfig, err
 	return r.sandbox, nil
 }
 
+// CheckTaskIdentity keeps every rule that can use a controlled sandbox
+// under the same host identity as its destination policy and network audit.
+func (r *Runtime) CheckTaskIdentity(subject, task string) error {
+	if r.sandbox != nil && r.sandbox.Network != nil && !r.sandbox.Network.BoundTo(subject, task) {
+		return fmt.Errorf("network policy belongs to a different subject or task")
+	}
+	return nil
+}
+
 // CheckSandboxSpecs validates static configuration without creating Workloads,
 // opening files or probing host availability. Run rechecks each request and
 // performs admission against current host conditions.

@@ -102,6 +102,9 @@ func Launch(args []string) int {
 		return reportFailure(status, "config", "invalid launch configuration")
 	}
 	sourceCount := len(c.Files) + len(c.directories())
+	if c.Controlled {
+		sourceCount++
+	}
 	bootstrapFD := 5 + sourceCount
 	lifeline := bootstrapFD + 1
 	if !inheritedFDs(5, lifeline) {

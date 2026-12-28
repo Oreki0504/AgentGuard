@@ -77,7 +77,7 @@ retains ownership of startup deadlines and cancellation.
 | 8–11 | Big-endian uint32 payload byte length, excluding 24-byte header |
 | 12–15 | Big-endian uint32 argc (1–256) |
 | 16–19 | Big-endian uint32 envc (0–256) |
-| 20–23 | Big-endian uint32 profile bits. Bit 0 enables Go. Other bits must be zero. |
+| 20–23 | Big-endian uint32 profile bits. Bit 0 enables Go and bit 1 enables Controlled networking. Other bits must be zero. |
 | 24 onward | NUL-terminated working directory, argc arguments, envc environment entries |
 
 All bytes must be consumed. The working directory and argv[0] must be clean
@@ -125,8 +125,11 @@ NNP is set and read back after Cx; libseccomp installs an amd64 default-EPERM
 allowlist with bad-architecture kill. Namespace/ptrace clone flags are rejected;
 clone3 returns ENOSYS to permit libc's constrained-clone fallback. fcntl,
 arch_prctl, prlimit64 and prctl have argument constraints. The Go bit adds
-shared, exclusive and unlock operations for `flock`. Guests cannot create sockets.
-Mount, ptrace, BPF,
+shared, exclusive and unlock operations for `flock`. The Controlled bit adds
+IPv4 TCP client operations including connection completion via `SO_ERROR`.
+Disabled guests cannot create sockets. Neither profile can create Unix
+sockets, bind or listen. The separate network namespace provides route
+isolation. The host proxy provides destination checks. Mount, ptrace, BPF,
 keyring, unshare and policy changes remain unavailable. Filesystem
 syscalls rely on read-only mounts and AppArmor for object authorization; the
 allowlist does not itself authorize paths. Additional workloads and their

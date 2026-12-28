@@ -72,6 +72,9 @@ func encodeBootstrapConfig(c Config) ([]byte, error) {
 	if c.GoRoot != "" {
 		profile |= 1
 	}
+	if c.Controlled {
+		profile |= 2
+	}
 	binary.BigEndian.PutUint32(data[20:24], profile)
 	for _, field := range fields {
 		data = append(data, field...)

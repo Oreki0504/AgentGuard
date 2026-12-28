@@ -54,6 +54,11 @@ func New(rt *agruntime.Runtime, policy StaticPolicy, sink audit.Sink) (*Gateway,
 		return nil, err
 	}
 	g.check = rt.CheckWorkspaceSpecsForID
+	for _, t := range g.tasks {
+		if err := rt.CheckTaskIdentity(t.subjectID, t.taskID); err != nil {
+			return nil, err
+		}
+	}
 	// Validate the whole policy before binding. The real directory mapping
 	// is checked again at bind time, before admitting any requests.
 	specs := make([]workload.Spec, len(g.policy.Rules))

@@ -58,8 +58,13 @@ func runInit(c Config, sources []*os.File, bootstrap, status *os.File) int {
 	if err := prctl(4 /* PR_SET_DUMPABLE */, 0); err != nil {
 		return reportFailure(status, "privilege", "cannot protect init descriptors")
 	}
-	if err := prepareBootstrapRootfs(c, sources, bootstrap); err != nil {
-
+	var relay *loopbackRelay
+	if c.Controlled {
+		relay = &loopbackRelay{pin: sources[len(sources)-1]}
+		sources = sources[:len(sources)-1]
+		defer relay.close()
+	}
+	if err := prepareProfileRootfs(c, sources, bootstrap, relay); err != nil {
 		return reportFailure(
 			status,
 			"rootfs",
@@ -73,6 +78,9 @@ func runInit(c Config, sources []*os.File, bootstrap, status *os.File) int {
 	defer contract.Close()
 	if err := dropMountAuthority(); err != nil {
 		return reportFailure(status, "privilege", "cannot remove mount authority")
+	}
+	if relay != nil {
+		relay.start()
 	}
 	signals := launcherSignals(true)
 	process, err := os.StartProcess(bootstrapEntry, []string{bootstrapEntry}, &os.ProcAttr{

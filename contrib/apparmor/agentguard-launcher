@@ -7,6 +7,14 @@ profile agentguard-launcher /usr/local/libexec/agentguard-launcher flags=(attach
   userns,
   capability sys_admin,
   capability setpcap,
+  # Only trusted PID 1 brings up loopback. Its assigned UDS is detached
+  # before guest start. Guests never inherit a listener or Unix socket.
+  capability net_admin,
+  network inet stream,
+  network unix stream,
+  owner /tmp/agentguard-network-*/gateway.sock rw,
+  umount /tmp/agentguard-rootfs-*/.agentguard/proxy,
+  /etc/ssl/certs/ca-certificates.crt r,
   signal (send, receive) peer=agentguard-launcher,
   signal (send) peer=agentguard-launcher//workload,
   signal (receive) peer=unconfined,
@@ -66,6 +74,10 @@ profile agentguard-launcher /usr/local/libexec/agentguard-launcher flags=(attach
   /.agentguard/bootstrap rCx -> workload,
 
   profile workload {
+    # Bootstrap denies sockets in Disabled and permits IPv4 clients only
+    # in Controlled. Neither profile can create AF_UNIX sockets.
+    network inet stream,
+    /etc/ssl/certs/ca-certificates.crt r,
     ptrace (tracedby, readby) peer=agentguard-launcher,
     signal (send, receive) peer=agentguard-launcher//workload,
     signal (receive) peer=agentguard-launcher,

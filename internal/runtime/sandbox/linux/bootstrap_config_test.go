@@ -29,10 +29,45 @@ func TestBootstrapWireContract(t *testing.T) {
 	if !bytes.Equal(data, append(header, payload...)) {
 		t.Fatalf("wrong C contract bytes: %x", data)
 	}
-	c.GoRoot, c.GoCache = "/opt/approved-go", "/tmp/approved-cache"
-	header[23] = 1
-	if data, err := encodeBootstrapConfig(c); err != nil || !bytes.Equal(data, append(header, payload...)) {
-		t.Fatalf("wrong Go profile contract bytes: %x, err: %v", data, err)
+	for _, profile := range []byte{1, 2, 3} {
+		cfg := c
+		cfg.Controlled = profile&2 != 0
+		if profile&1 != 0 {
+			cfg.GoRoot, cfg.GoCache = "/opt/approved-go", "/tmp/approved-cache"
+		}
+		header[23] = profile
+		if data, err := encodeBootstrapConfig(cfg); err != nil || !bytes.Equal(data, append(header, payload...)) {
+			t.Fatalf("wrong profile %d contract bytes: %x, err: %v", profile, data, err)
+		}
+	}
+}
+
+func TestControlledSessionRequiresAssignedSocket(t *testing.T) {
+	file, err := os.Open("/usr/bin/dash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	for _, tc := range []struct {
+		controlled bool
+		pin        *os.File
+	}{{true, nil}, {true, file}, {false, file}} {
+		cfg := testConfig(t)
+		cfg.Controlled, cfg.ProxyPin = tc.controlled, tc.pin
+		bootstrap, err := os.Open("/usr/bin/dash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, err := Prepare(cfg, bootstrap); err == nil {
+			s.Close()
+			t.Fatal("accepted missing, invalid or unexpected network endpoint")
+		}
+		if _, err := file.Stat(); err != nil {
+			t.Fatal("closed borrowed descriptor")
+		}
+		if _, err := bootstrap.Stat(); err == nil {
+			t.Fatal("leaked owned bootstrap descriptor")
+		}
 	}
 }
 

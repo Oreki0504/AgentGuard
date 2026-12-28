@@ -84,7 +84,7 @@ func TestTaskHelpDoesNotLoadCredentials(t *testing.T) {
 	if code := run([]string{"task", "--help"}, h.deps); code != 0 || h.host.calls != 0 || h.err.Len() != 0 {
 		t.Fatal(code, h.err.String())
 	}
-	for _, name := range []string{"-goal", "-script", "-auth", "-input", "-go-root", "-max-turns", "-shell-timeout"} {
+	for _, name := range []string{"-goal", "-script", "-auth", "-input", "-go-root", "-allow-host", "-max-turns", "-shell-timeout"} {
 		if !strings.Contains(h.out.String(), name) {
 			t.Errorf("missing help for %s", name)
 		}

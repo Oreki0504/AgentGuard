@@ -63,6 +63,13 @@ type Event struct {
 	PID    int    `json:"pid,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	Detail string `json:"detail,omitempty"`
+
+	ConnectionID string `json:"connection_id,omitempty"`
+	Destination  string `json:"destination,omitempty"`
+	Port         uint16 `json:"port,omitempty"`
+	Address      string `json:"address,omitempty"`
+	BytesIn      int64  `json:"bytes_in,omitempty"`
+	BytesOut     int64  `json:"bytes_out,omitempty"`
 }
 
 // Sink receives events synchronously, including from runtime cleanup hooks.

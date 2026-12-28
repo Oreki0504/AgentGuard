@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 const oPath = 0x200000
@@ -177,6 +179,20 @@ func prepare(c Config, bootstrap *os.File, pins []*os.File) (*Session, error) {
 			}
 			identities = append(identities, info)
 		}
+	}
+	if c.Controlled != (c.ProxyPin != nil) {
+		return nil, fmt.Errorf("missing or unexpected proxy descriptor")
+	}
+	if c.Controlled {
+		info, err := c.ProxyPin.Stat()
+		if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
+			return nil, fmt.Errorf("expected the private gateway socket")
+		}
+		fd, err := unix.FcntlInt(c.ProxyPin.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+		if err != nil {
+			return nil, err
+		}
+		s.sources = append(s.sources, os.NewFile(uintptr(fd), "proxy"))
 	}
 	s.read, s.write, err = os.Pipe()
 	if err != nil {
