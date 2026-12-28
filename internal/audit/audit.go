@@ -49,6 +49,12 @@ type Event struct {
 	Outcome       string        `json:"outcome,omitempty"`
 	Duration      time.Duration `json:"duration_ns,omitempty"`
 
+	Model         string `json:"model,omitempty"`
+	ToolRequestID string `json:"tool_request_id,omitempty"`
+	Turns         uint64 `json:"turns,omitempty"`
+	InputTokens   *int64 `json:"input_tokens,omitempty"`
+	OutputTokens  *int64 `json:"output_tokens,omitempty"`
+
 	CleanupFailed     bool          `json:"cleanup_failed,omitempty"`
 	ResourcesRetained bool          `json:"resources_retained,omitempty"`
 	MemoryPeakBytes   *uint64       `json:"memory_peak_bytes,omitempty"`
