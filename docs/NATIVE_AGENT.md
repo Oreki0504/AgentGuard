@@ -73,7 +73,7 @@ test in three separate Workloads. The owner supplies the scripts here.
 
 ```sh
 agentguard_scope bin/agentguard task \
-  --project cmd/agentguard-shell/fixture \
+  --project testdata/packing-labels \
   --input labels.sh --input test.sh --output "$owner/demo" \
   --script 'sh test.sh' \
   --script 'sed "s|items / capacity|(items + capacity - 1) / capacity|" labels.sh > fixed && mv fixed labels.sh' \
@@ -202,7 +202,7 @@ sends the goal and tool observations to that provider.
 
 ```sh
 agentguard_scope bin/agentguard task \
-  --project cmd/agentguard-shell/fixture \
+  --project testdata/packing-labels \
   --input README.md --input labels.sh --input test.sh \
   --output "$owner/agent" --auth api-key --model "$MODEL" \
   --max-turns 12 --deadline 15m \
@@ -300,10 +300,25 @@ Timeout, cancellation, isolation, audit or cleanup failure withholds the
 candidate. An uncatchable crash can leave temporary state for an operator
 to inspect. The host does not resume a task or automatically apply changes.
 
+## Offline integration tests
+
+With the [host prepared](#prepare-the-host), run the scripted Shell tests
+and the agent loop against a local Responses fixture. The tests use
+a synthetic credential. They exercise read-only mounts, permission
+denials, timeout recovery, storage and output limits, cancellation and
+cleanup in real Workloads.
+
+```sh
+agentguard_scope env AGENTGUARD_TEST_NATIVE=1 go test ./internal/task -count=1 \
+  -run '^TestNative(Boundary|Shell)Integration$' -timeout 10m
+```
+
 ## Reproduce the repairs
 
-The harness reads the fixture at `0c46bef5eaa758c0f164f64f4027ea59946cf2da`
-using Git. It builds a private copy, validates the manifest and only accepts
+The [repair harness](../scripts/phase4.py) reads the original fixture from
+Git revision `0c46bef5eaa758c0f164f64f4027ea59946cf2da`. The [packing label
+example](../testdata/packing-labels) contains the same files for local use.
+The harness builds a private copy, validates the manifest and only accepts
 a bounded text patch touching existing implementation files. It checks the
 patch with Git, reconstructs inputs from the originals and candidate source
 bytes, then starts a fresh read-only task with networking disabled.

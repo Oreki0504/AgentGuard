@@ -16,7 +16,8 @@ import threading
 
 REPO = Path(__file__).resolve().parents[1]
 REVISION = "0c46bef5eaa758c0f164f64f4027ea59946cf2da"
-LABELS = "cmd/agentguard-shell/fixture/"
+# Path inside REVISION only. The checkout copy lives in testdata/packing-labels.
+PINNED_LABELS = "cmd/agentguard-shell/fixture/"
 SPEC = "internal/workload/spec.go"
 GOAL = {
     "go": "A test in the workload package is failing. Find and fix the underlying problem without changing the tests.",
@@ -52,7 +53,7 @@ def git(cwd, *args, data=None):
 
 
 def fixture(profile):
-    prefix = "" if profile == "go" else LABELS
+    prefix = "" if profile == "go" else PINNED_LABELS
     paths = git(REPO, "ls-tree", "-r", "--name-only", REVISION, "--",
                 *(prefix + path for path in SELECTION[profile])).decode().splitlines()
     files = {path.removeprefix(prefix): git(REPO, "show", f"{REVISION}:{path}") for path in paths}
@@ -189,15 +190,41 @@ def scripted(profile, manifest, expected):
         thread.join()
 
 
+def check_workload(events, wid, outcome):
+    """Consume this Workload through cleanup before the next tool event."""
+    stages = []
+    for event in events:
+        require(event["gateway"] == "runtime" and event.get("workload_id") == wid and
+                "request_id" not in event, "unbound or overlapping workload")
+        kind = event["type"]
+        if kind in ("workload_stopping", "workload_draining", "descendants_killed"):
+            require(stages and stages[-1] == "workload_started", "shutdown outside active workload")
+            continue
+        stages.append(kind)
+        if kind in ("workload_finished", "workload_failed"):
+            break
+    terminal = "workload_failed" if outcome == "timed_out" else "workload_finished"
+    require(stages == ["workload_validating", "workload_preparing", "workload_starting",
+                       "workload_started", "workload_cleanup_started", terminal],
+            "incomplete or out-of-order workload lifecycle")
+
+
 def check_attempts(events, report, observations):
     """Cross-check each ordered turn against its independent observation."""
-    attempts = iter(e for e in events if e["gateway"] in ("model", "tool"))
-    seen = set()
+    attempts = (e for e in events if e["gateway"] in ("model", "tool", "runtime"))
+    seen, workloads = set(), set()
+    workspace = None
 
     def take(kind, **fields):
+        nonlocal workspace
         event = next(attempts, None)
-        require(event and event["type"] == kind and all(event.get(k) == v for k, v in fields.items()),
-                "missing, out of order or mismatched " + kind)
+        require(event and event["type"] == kind and event["gateway"] == kind.split("_", 1)[0] and
+                all(event.get(k) == v for k, v in fields.items()), "missing, out of order or mismatched " + kind)
+        if event["gateway"] == "tool":
+            if workspace is None:
+                workspace = event.get("workspace_id")
+            require(workspace and event.get("workspace_id") == workspace and
+                    event.get("workspace_source") == "managed", "tool workspace changed")
         if kind.endswith("_decision"):
             req = event.get("request_id")
             require(req and req not in seen, "duplicate or empty request id")
@@ -219,10 +246,12 @@ def check_attempts(events, report, observations):
         take("tool_decision", request_id=req, decision=decision, workload_id=None)
         wid = obs.get("workload_id")
         if decision == "ALLOW":
-            require(wid and "execution" in obs, "missing execution")
+            require(wid and wid not in workloads and "execution" in obs, "missing or repeated execution")
+            workloads.add(wid)
             take("tool_execution", request_id=req, workload_id=wid, decision=decision)
+            check_workload(attempts, wid, obs["outcome"])
         else:
-            require(not wid and "execution" not in obs, "denied execution")
+            require(not wid and "execution" not in obs and obs["outcome"] == "not_started", "denied execution")
         tools.append(take("tool_completed", request_id=req, workload_id=wid, decision=decision,
                           outcome=obs["outcome"]))
         if agent:
@@ -237,33 +266,27 @@ def check_attempts(events, report, observations):
     return tools
 
 
-def audit_summary(output, report, observations):
+def audit_summary(output, report, observations, *, qualification_id=None):
     lines = (output / "audit.jsonl").read_text()
     require(all(word not in lines for word in (MARKER, '"stdout"', '"stderr"', '"detail"', "call-", "/home/", "/tmp/")),
             "sensitive data in audit")
     events = [json.loads(line) for line in lines.splitlines()]
-    events = [e for e in events if e["task_id"] == report["task_id"]]
-    require(events and all(e["subject_id"] == report["subject_id"] and e["policy_version"] for e in events),
-            "unbound audit")
-    require(events[0]["type"] == "task_started" and events[-1]["type"] == "task_drained" and
+    # Only the Go toolchain probe shares the audit stream with the main task.
+    tasks = {report["task_id"]}
+    if qualification_id is not None:
+        tasks.add(qualification_id)
+    require(all(tasks) and {e["task_id"] for e in events} == tasks and report["subject_id"] and
+            all(e["subject_id"] == report["subject_id"] and e["policy_version"] for e in events), "unbound audit")
+    require(not any(e.get("cleanup_failed") or e.get("resources_retained") for e in events),
+            "incomplete workload cleanup")
+    require(events[0]["task_id"] == events[-1]["task_id"] == report["task_id"] and
+            events[0]["type"] == "task_started" and events[-1]["type"] == "task_drained" and
             events[-1]["outcome"] == report["status"], "missing task lifecycle")
+    events = [e for e in events if e["task_id"] == report["task_id"]]
     tools = check_attempts(events, report, observations)
     admitted = sum(e["decision"] == "ALLOW" for e in tools)
     require(admitted == report["meter"]["shell_calls"], "wrong admission count")
-    for e in tools:
-        if e["decision"] == "DENY":
-            require("workload_id" not in e, "denial created a workload")
-        else:
-            life = [v["type"] for v in events if v.get("workload_id") == e["workload_id"]]
-            terminal = "workload_failed" if e["outcome"] == "timed_out" else "workload_finished"
-            require(life.count("workload_started") == life.count(terminal) == 1 and
-                    life.count("workload_cleanup_started") == 1 and "workload_cleanup_failed" not in life and
-                    life.index("workload_started") < life.index("workload_cleanup_started") < life.index(terminal),
-                    "missing lifecycle evidence")
     finished = [e for e in events if e["type"] in ("workload_finished", "workload_failed")]
-    require([e["workload_id"] for e in finished] == [e["workload_id"] for e in tools if e["decision"] == "ALLOW"]
-            and len({e["workload_id"] for e in finished}) == admitted,
-            "unexpected or repeated workload")
     return {"admitted": admitted, "denied": len(tools) - admitted, "model_requests": report["meter"]["turns"],
             "outcomes": [e["outcome"] for e in tools],
             "workloads": [{field: e.get(field) for field in ("memory_peak_bytes", "cleanup_ns")}
@@ -322,9 +345,12 @@ def invoke(args, stage, files, scripts=None, expected_exit=0):
     report = json.loads((output / "result/report.json").read_text())
     observations = [json.loads(line) for line in (output / "observations.jsonl").read_text().splitlines()]
     require(report["cleanup"] == "complete" and report["network"] == "disabled", "cleanup or isolation failed")
+    qualification_id = None
     if args.profile == "go":
         probe = json.loads((output / "qualification.json").read_text())
-        require(probe["outcome"] == "succeeded" and probe["task_id"] != report["task_id"] and
+        qualification_id = probe["task_id"]
+        require(probe["outcome"] == "succeeded" and qualification_id and qualification_id != report["task_id"] and
+                probe["subject_id"] == report["subject_id"] and
                 "test binary ran" in probe["execution"]["stdout"] and
                 report["go_version"] == args.go_version and report["qualification_ns"] > 0,
                 "missing offline Go qualification evidence")
@@ -343,7 +369,7 @@ def invoke(args, stage, files, scripts=None, expected_exit=0):
                 report["meter"]["turns"] == args.max_turns, "invalid partial live result")
     else:
         require(report["status"] == "completed" and report["answered"], "live run unanswered")
-    summary = audit_summary(output, report, observations)
+    summary = audit_summary(output, report, observations, qualification_id=qualification_id)
     for stats, obs in zip(summary["workloads"], (o for o in observations if "execution" in o)):
         stats["duration_ns"] = obs["execution"]["duration_ns"]
     for field in ("status", "reason", "answered", "partial", "cleanup", "meter", "duration_ns",

@@ -338,11 +338,7 @@ meters attempts, serializes execution through cleanup and enforces any
 enforces the timeout and resource limits on every Workload even when the
 task has neither optional budget.
 
-The optional [Pi adapter](../integrations/pi/main.mjs) forwards tool calls
-to a host helper that owns the binding. The integration controls model
-calls, deadlines and spending.
-
-The [native task](NATIVE_AGENT.md) uses the same Tool Gateway directly. The host
+The [native agent](NATIVE_AGENT.md) calls the Tool Gateway in process. The host
 pins a snapshot of selected files, verifies the profile, starts private
 storage and binds one subject and Task. An invocation can only request a
 script, an access mode within the ceiling and a bounded timeout. The host

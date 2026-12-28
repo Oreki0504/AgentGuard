@@ -10,7 +10,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch as mock_patch
 
-import phase4
+if __package__:
+    from . import phase4
+else:
+    import phase4
 
 
 def patch(path, old, new):
@@ -47,6 +50,13 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2)
                 self.assertIn(expected, proc.stderr)
                 self.assertFalse(self.root.exists())
+
+    def test_example_matches_pinned_labels(self):
+        demo = phase4.REPO / "testdata/packing-labels"
+        for name, data in phase4.fixture("shell").items():
+            with self.subTest(path=name):
+                self.assertFalse((demo / name).is_symlink())
+                self.assertEqual(data, (demo / name).read_bytes())
 
     def test_packing_labels(self):
         files = phase4.fixture("shell")
@@ -165,6 +175,9 @@ class Acceptance(unittest.TestCase):
             dict(gateway="model", type="model_completed", request_id="m2", decision="ALLOW",
                  outcome="completed", turns=2),
         ]
+        for event in events:
+            if event["gateway"] == "tool":
+                event.update(workspace_id="ws", workspace_source="managed")
         self.assertEqual([events[3]], phase4.check_attempts(events, report, [observation]))
         for i, invalid in enumerate((
                 events[:-1], events + [events[-1]], events[:2] + events[1:],
@@ -177,3 +190,66 @@ class Acceptance(unittest.TestCase):
                 phase4.check_attempts(invalid, report, [observation])
         with self.assertRaises(ValueError):
             phase4.check_attempts(events, report, [dict(observation, outcome="succeeded")])
+
+    def test_native_audit_binds_each_call_through_cleanup(self):
+        self.root.mkdir()
+        binding = dict(task_id="task", subject_id="owner")
+        report = dict(**binding, mode="scripts", shell_attempts=2, answered=False,
+                      meter={"turns": 0, "shell_calls": 2}, status="completed")
+        observations, events = [], [dict(gateway="task", type="task_started")]
+        for n in ("1", "2"):
+            wid = "work-" + n
+            tool = dict(gateway="tool", request_id="req-" + n, decision="ALLOW",
+                        workspace_id="ws", workspace_source="managed")
+            observations.append(dict(**binding, request_id=tool["request_id"], workload_id=wid,
+                                     decision="ALLOW", outcome="succeeded", execution={}))
+            events.append(dict(tool, type="tool_decision"))
+            events.append(dict(tool, type="tool_execution", workload_id=wid))
+            for stage in ("validating", "preparing", "starting", "started", "cleanup_started", "finished"):
+                events.append(dict(gateway="runtime", type="workload_" + stage, workload_id=wid))
+            events.append(dict(tool, type="tool_completed", workload_id=wid, outcome="succeeded"))
+        report["last_tool"] = observations[-1]
+        events.append(dict(gateway="task", type="task_drained", outcome=report["status"]))
+
+        def check(trace, *, qualification_id=None):
+            lines = [json.dumps(dict(binding, policy_version="1", **e)) for e in trace]
+            (self.root / "audit.jsonl").write_text("\n".join(lines) + "\n")
+            return phase4.audit_summary(self.root, report, observations, qualification_id=qualification_id)
+
+        self.assertEqual(2, check(events)["admitted"])
+        # A different task cannot silently disappear when selecting the main trace.
+        first_end = next(i for i, e in enumerate(events) if e["type"] == "tool_completed")
+        probe = [dict(e, task_id="probe") for e in events[1:first_end + 1]]
+        combined = events[:1] + probe + events[1:]
+        with self.assertRaises(ValueError):
+            check(combined)
+        self.assertEqual(2, check(combined, qualification_id="probe")["admitted"])
+        with self.assertRaises(ValueError):
+            check(events, qualification_id="probe")
+        probe[0]["subject_id"] = "other"
+        with self.assertRaises(ValueError):
+            check(combined, qualification_id="probe")
+        validating = next(i for i, e in enumerate(events) if e["type"] == "workload_validating")
+        stopping = dict(gateway="runtime", type="workload_stopping", workload_id="work-1")
+        with self.assertRaises(ValueError):
+            check(events[:validating] + [stopping] + events[validating:])
+        for kind, change in [
+            ("tool_decision", {"workspace_id": "other"}),
+            ("tool_execution", {"workspace_source": "attached"}),
+            ("tool_completed", {"request_id": "other"}),
+            ("workload_started", {"workload_id": "work-2"}),
+            ("workload_finished", {"resources_retained": True}),
+            ("tool_completed", {"cleanup_failed": True}),
+        ]:
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                invalid = copy.deepcopy(events)
+                next(e for e in invalid if e["type"] == kind).update(change)
+                check(invalid)
+        cleanup = next(i for i, e in enumerate(events) if e["type"] == "workload_cleanup_started")
+        missing = events.copy()
+        missing.pop(cleanup)
+        reordered = events.copy()
+        reordered[cleanup], reordered[cleanup + 1] = reordered[cleanup + 1], reordered[cleanup]
+        for trace in (missing, reordered):
+            with self.assertRaises(ValueError):
+                check(trace)

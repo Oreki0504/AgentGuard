@@ -26,8 +26,9 @@ must be unique for the lifetime of a Gateway.
 environment, requested capabilities, optional `workspace_access` and an
 optional activity label. It cannot set subject/task/request/Workload IDs,
 policy, decisions, profiles, mounts, security mode or host execution flags.
-The [shell transport](../cmd/agentguard-shell/protocol.go) rejects
-unknown fields and keeps binding establishment separate from request decoding.
+For native tasks the [Model Gateway](MODEL_GATEWAY.md#dispatch-and-streaming)
+validates proposed shell arguments. The [agent loop](../internal/agent/loop.go)
+passes the script, access request and timeout to the existing task binding.
 
 The only supported capability is `command.execute`. A rule's `Resource`
 provides a safe logical label for audit. The agent can request a level of
@@ -204,12 +205,11 @@ concurrent requests must be safe for concurrent calls. Runtime calls
 promptly even when its log destination stalls. The sink interface has
 no durable-write acknowledgment.
 
-The reference helper shares one [bounded stream](../internal/audit/stream.go)
-between Runtime and Gateway. Its single writer removes free-form `detail`
-and preserves event order. Call `Flush` outside execution hooks to confirm
-writes through the current command. Stop producers before calling `Close`.
-If a write stalls, the stream cancels the session. An uninterruptible
-writer may remain until the pipe closes or the helper exits.
+The [native task](../internal/task/audit.go) shares one [bounded stream](../internal/audit/stream.go)
+across the Runtime and Gateways. Its single writer removes free-form `detail`
+and preserves event order. Call `Flush` outside execution hooks. Stop
+producers before calling `Close`. A stalled write cancels the task. If
+the host cannot confirm audit delivery, it withholds the patch.
 
 ## Audit
 

@@ -641,8 +641,8 @@ Workload can still run code left in the workspace by a previous call.
   Denied requests still cost host time and audit space. The trusted host
   must account for request traffic and retained data across tasks.
 - Keep log I/O out of Runtime lifecycle hooks. Test a full pipe with the
-  reader still open as well as a disconnected reader. The reference
-  helper cancels on audit failure and withholds results. Pending records
+  reader still open as well as a disconnected reader. The native
+  agent cancels on audit failure and withholds the patch. Pending records
   can be lost. Durable audit storage remains a host responsibility.
 - Treat verification as execution of untrusted code. An independent test
   may load the Agent's changes. Run it in a fresh restricted sandbox with

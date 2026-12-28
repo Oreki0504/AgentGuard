@@ -63,6 +63,7 @@ type fakeSession struct {
 	drained, cleaned bool
 	fail             string
 	cancel           func()
+	output           string
 }
 
 func (f *fakeSession) bind(ctx context.Context, b binding) (*session, error) {
@@ -101,7 +102,13 @@ func (f *fakeSession) bind(ctx context.Context, b binding) (*session, error) {
 		if !f.drained {
 			t.Fatal("cleanup before drain")
 		}
+		absent(t, filepath.Join(f.output, "result"))
 		f.cleaned = true
+		if f.fail == "audit" {
+			// The candidate is staged. Make the real audit writer fail its
+			// final flush with a timestamp outside the JSON year range.
+			b.sink.Record(audit.Event{Type: audit.EventCleanupStarted, Time: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)})
+		}
 		if f.fail == "cleanup" {
 			return errors.New("volume failed")
 		}
@@ -113,12 +120,12 @@ func (f *fakeSession) bind(ctx context.Context, b binding) (*session, error) {
 }
 
 func TestScriptedCleanupAndPublication(t *testing.T) {
-	for _, fault := range []string{"", "cancel", "drain", "cleanup", "export"} {
+	for _, fault := range []string{"", "cancel", "drain", "cleanup", "export", "audit"} {
 		t.Run("fault_"+fault, func(t *testing.T) {
 			c := fixture(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			f := &fakeSession{t: t, fail: fault}
+			f := &fakeSession{t: t, fail: fault, output: c.Output}
 			if fault == "cancel" {
 				f.cancel = cancel
 			}
@@ -155,6 +162,10 @@ func TestScriptedCleanupAndPublication(t *testing.T) {
 				}
 			case "drain", "cleanup":
 				if r.Reason != "cleanup_failed" || r.Cleanup != "failed" || err == nil {
+					t.Fatal(r, err)
+				}
+			case "audit":
+				if r.Reason != "audit_failed" || r.Cleanup != "complete" || !errors.Is(err, audit.ErrUnavailable) {
 					t.Fatal(r, err)
 				}
 			case "export":
@@ -209,7 +220,7 @@ func TestTaskWithScriptedProvider(t *testing.T) {
 			c.ShellTimeout = 43 * time.Second
 			c.Model, c.Endpoint, c.Goal, c.MaxTurns = "trial", srv.URL+"/responses", "private_goal", 2
 			c.Credential = func(context.Context) (string, error) { return "credential_marker", nil }
-			f := &fakeSession{t: t}
+			f := &fakeSession{t: t, output: c.Output}
 			r, err := run(t.Context(), c, f.bind)
 			if err != nil || !r.CanPublish() || r.Answered != final || r.Partial == final || !f.cleaned || calls.Load() != 2 || r.Cleanup != "complete" || r.Meter.Turns != 2 {
 				t.Fatalf("%+v err %v", r, err)

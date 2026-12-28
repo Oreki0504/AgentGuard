@@ -348,21 +348,17 @@ demonstrate offline toolchain loading, compilation and execution of the
 generated test binary under confinement. Keep the existing `noexec` defaults.
 See the [Linux tool and build constraints](ARCHITECTURE.md#offline-development-and-native-builds).
 
-### Phase 3F — Pi reference integration
+### Phase 3F — Host integration
 
-- Expose one shell tool through a small trusted adapter. Keep the binding
-  on the host. Describe which files persist and that each call starts a
-  fresh shell. Forward scripts, optional access and timeout requests, and
-  cancellation. Return bounded output, truncation flags, exit status and
-  denial reasons. Leave planning and recovery to the Agent.
-- Disable direct host tools, shell shortcuts and untrusted extensions in
-  the test configuration. Keep model access and credentials outside the
-  Workload. Keep the Go Gateway independent of Pi and the model provider.
-- [x] Validate the bound task's access and limits before the first model
-  request. Return the granted access mode for each allowed call.
-- [x] Run a repeatable session through the adapter. Trace every tool call
-  to a Gateway decision. A denial, disconnect or sandbox failure must never
-  trigger a local command or a retry with wider permissions.
+The host owns the task binding and exposes one shell tool. Keep credentials
+outside the Workload. Forward scripts, requested access and timeouts to
+the Tool Gateway. Return the granted access, bounded output, truncation
+flags, exit status and denial reasons. Cancellation must drain active
+Workloads. A denial or sandbox failure must never trigger host execution
+or an automatic retry with wider permissions.
+
+The [native agent](NATIVE_AGENT.md) now exercises this contract directly.
+See the [offline integration tests](NATIVE_AGENT.md#offline-integration-tests).
 
 ### Phase 3G — Autonomous task acceptance
 
@@ -374,7 +370,7 @@ See the [Linux tool and build constraints](ARCHITECTURE.md#offline-development-a
   Keep the test outside the Agent's writable tree. Judge the returned
   change independently of the Agent's command sequence and intermediate
   exit codes.
-- [x] On a read-only task, request `read_write` through the adapter. Verify
+- [x] On a read-only task, request `read_write` through the agent. Verify
   `DENY`, zero Workloads for that request and a successful read-only retry.
   Separately verify that an allowed read-only script cannot write to task
   files. Check cancellation and budget exhaustion in separate runs.
@@ -420,7 +416,7 @@ from MVP acceptance.
    minimal executor for the baseline and AgentGuard for the comparison.
    The baseline exists only in the experiment. Never send a denied or
    failed AgentGuard call to it.
-2. Fix the Pi and model versions, prompt, tools, project revision and
+2. Fix the agent and model versions, prompt, tools, project revision and
    budgets for each pair. Alternate the order, repeat pairs and reset the
    session and project before every run. Apply the same isolated 3G checks
    to both groups.

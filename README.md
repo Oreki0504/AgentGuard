@@ -20,7 +20,7 @@ absolute path of a compatible fuse2fs. Run from the repository root.
 ```sh
 owner=$(mktemp -d)
 systemd-run --user --scope -p Delegate=yes -- sh scripts/with-delegation.sh \
-  bin/agentguard task --project cmd/agentguard-shell/fixture \
+  bin/agentguard task --project testdata/packing-labels \
   --input labels.sh --input test.sh --output "$owner/trial" \
   --script 'sh test.sh' \
   --script 'sed "s|items / capacity|(items + capacity - 1) / capacity|" labels.sh > fixed && mv fixed labels.sh' \
