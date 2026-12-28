@@ -319,7 +319,7 @@ go test -race ./... -count=1
 ```
 
 Build and install the independent Bootstrap using [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)
-before installing the matching v3 launcher. After reviewing `scripts/install-launcher.sh` and
+before installing the matching v4 launcher. After reviewing `scripts/install-launcher.sh` and
 `contrib/apparmor/agentguard-launcher`, a host administrator installs the
 root-owned launcher and its confined AppArmor profile:
 
@@ -470,8 +470,8 @@ Phase 2C runs the fixed C Bootstrap after the Workload AppArmor transition.
 It checks the enforce label, all five zero capability sets, readonly executable
 mounts and FD contract, then installs NNP and a default-deny seccomp filter.
 Go PID1 reports READY only after the expected Guest exec event and successful
-resume/detach. The outer launcher contract is v3; mixed versions fail
-closed. Direct execution remains an explicit separate Runtime configuration.
+resume/detach. The launcher uses protocol v4 with Bootstrap wire version 2.
+Every sandbox gets a private network namespace. Direct execution remains an explicit separate Runtime configuration.
 
 The independently built C artifact and installation are documented in
 [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md). Selected lifecycle cases and the installed

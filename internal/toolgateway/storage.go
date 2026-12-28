@@ -1,12 +1,14 @@
 package toolgateway
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 
 	agruntime "github.com/Oreki0504/AgentGuard/internal/runtime"
@@ -45,7 +47,7 @@ func operatorOwned(info os.FileInfo) bool {
 
 // provision owns only the private directory it creates. The trusted parent
 // remains open for rollback until binding and policy preflight both succeed.
-func (g *Gateway) provision(t *task, opts *ShellTaskOptions) error {
+func (g *Gateway) provision(ctx context.Context, t *task, opts *ShellTaskOptions) error {
 	if g.rootInfo == nil {
 		return fmt.Errorf("managed tasks require a workspace root")
 	}
@@ -71,7 +73,12 @@ func (g *Gateway) provision(t *task, opts *ShellTaskOptions) error {
 	if err == nil && opts != nil {
 		err = g.checkShellStorage(t)
 		if err == nil {
-			err = stageFiles(t.path, created, opts.Inputs)
+			err = stageFiles(ctx, t.path, created, opts, func() error {
+				if t.shell.rule.GoToolchain != nil {
+					return t.workspace.RequireFree(agruntime.GoMinFreeBytes)
+				}
+				return nil
+			})
 		}
 		if err != nil {
 			err = errors.Join(err, t.workspace.Close())
@@ -99,7 +106,7 @@ func (g *Gateway) checkShellStorage(t *task) error {
 
 // Stage only caller-selected bytes in a new, private directory. No source
 // traversal, links, executable metadata or implicit checkout inheritance.
-func stageFiles(path string, created os.FileInfo, files map[string][]byte) (err error) {
+func stageFiles(ctx context.Context, path string, created os.FileInfo, opts *ShellTaskOptions, staged func() error) (err error) {
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return err
@@ -118,10 +125,7 @@ func stageFiles(path string, created os.FileInfo, files map[string][]byte) (err 
 			}
 		}
 	}()
-	for name, data := range files {
-		if !fs.ValidPath(name) || name == "." {
-			return fmt.Errorf("invalid staged file name")
-		}
+	makeDirs := func(name string) error {
 		for i, c := range name {
 			if c != '/' {
 				continue
@@ -130,21 +134,54 @@ func stageFiles(path string, created os.FileInfo, files map[string][]byte) (err 
 			if ownedDirs[dir] {
 				continue
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := root.Mkdir(dir, 0700); err != nil {
 				return err
 			}
 			owned = append(owned, dir)
 			ownedDirs[dir] = true
 		}
+		return nil
+	}
+	for _, dir := range opts.Directories {
+		if !fs.ValidPath(dir) || dir == "." {
+			return fmt.Errorf("invalid staged directory")
+		}
+		if err := makeDirs(dir + "/"); err != nil {
+			return err
+		}
+	}
+	for name, data := range opts.Inputs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !fs.ValidPath(name) || name == "." {
+			return fmt.Errorf("invalid staged file name")
+		}
+		if err := makeDirs(name); err != nil {
+			return err
+		}
 		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
 		owned = append(owned, name)
-		_, writeErr := f.Write(data)
-		if err := errors.Join(writeErr, f.Close()); err != nil {
+		for block := range slices.Chunk(data, 1<<20) {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(err, f.Close())
+			}
+			if _, err := f.Write(block); err != nil {
+				return errors.Join(err, f.Close())
+			}
+		}
+		if err := f.Close(); err != nil {
 			return err
 		}
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return staged()
 }

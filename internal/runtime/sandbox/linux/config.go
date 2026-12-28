@@ -7,13 +7,13 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	// Version 3 adds the guest-exit lifecycle policy, GUEST_EXITED and
-	// EXIT.descendants_killed. Version 2 required the Bootstrap source FD and
-	// kernel-confirmed Guest READY.
-	Version               = 3
+	// Version 4 requires a fresh network namespace and binds two additional
+	// source descriptors for the Go profile. Reject older launchers.
+	Version               = 4
 	DefaultStartupTimeout = 5 * time.Second
 	MaxStartupTimeout     = 30 * time.Second
 	MaxConfigSize         = 64 * 1024
@@ -21,6 +21,10 @@ const (
 
 	MinTerminationGrace = 100 * time.Millisecond
 	MaxTerminationGrace = 10 * time.Second
+
+	goRootTarget  = "/opt/go"
+	goCacheTarget = "/cache/go"
+	goBuildTarget = "/build"
 )
 
 // BindMount and File are operator-authorized host exposures, never request
@@ -47,11 +51,35 @@ type Config struct {
 	StartupTimeout time.Duration
 	Mounts         []BindMount
 	Files          []File
+	// Both paths are supplied by the trusted Runtime or both absent. They
+	// have dedicated descriptor slots and fixed destinations and modes.
+	GoRoot, GoCache string
 	// OnGuestExit is "wait" (drain descendants) or "terminate".
 	OnGuestExit string
 	// TerminationGrace is the SIGTERM-to-SIGKILL delay PID1 uses under the
 	// terminate policy.
 	TerminationGrace time.Duration
+}
+
+// The executable exception exists only in the derived mount table. No
+// generic BindMount (including one from a legacy configuration) can set it.
+type directoryMount struct {
+	BindMount
+	toolchain bool
+}
+
+func (c Config) directories() []directoryMount {
+	dirs := make([]directoryMount, 0, len(c.Mounts)+2)
+	for _, mount := range c.Mounts {
+		dirs = append(dirs, directoryMount{BindMount: mount})
+	}
+	if c.GoRoot != "" {
+		dirs = append(dirs,
+			directoryMount{BindMount: BindMount{Source: c.GoRoot, Target: goRootTarget, ReadOnly: true}, toolchain: true},
+			directoryMount{BindMount: BindMount{Source: c.GoCache, Target: goCacheTarget}},
+		)
+	}
+	return dirs
 }
 
 func cleanAbsolute(p string) bool {
@@ -109,12 +137,29 @@ func (c Config) validateBase() error {
 	if len(c.Mounts) > 32 || len(c.Files) == 0 || len(c.Files) > 32 {
 		return fmt.Errorf("invalid number of filesystem exposures")
 	}
+	if c.GoRoot != "" || c.GoCache != "" {
+		if !cleanAbsolute(c.GoRoot) || c.GoRoot == "/" || !utf8.ValidString(c.GoRoot) ||
+			!cleanAbsolute(c.GoCache) || c.GoCache == "/" || !utf8.ValidString(c.GoCache) ||
+			overlaps(c.GoRoot, c.GoCache) || overlaps(c.GoRoot, c.Rootfs) || overlaps(c.GoCache, c.Rootfs) {
+			return fmt.Errorf("invalid Go toolchain or cache source")
+		}
+		for _, m := range c.Mounts {
+			if m.Target != "/workspace" || overlaps(m.Source, c.GoRoot) || overlaps(m.Source, c.GoCache) {
+				return fmt.Errorf("invalid Go workspace mapping")
+			}
+		}
+		for _, f := range c.Files {
+			if overlaps(f.Source, c.GoCache) {
+				return fmt.Errorf("approved file overlaps Go cache")
+			}
+		}
+	}
 	targets := []string{}
 	validate := func(source, target string, directory bool) error {
 		if !cleanAbsolute(source) || source == "/" || !cleanAbsolute(target) || target == "/" {
 			return fmt.Errorf("exposure paths must be absolute, clean and non-root")
 		}
-		for _, reserved := range []string{"/proc", "/dev", "/tmp", "/.oldroot"} {
+		for _, reserved := range []string{"/proc", "/dev", "/tmp", "/.oldroot", goRootTarget, goCacheTarget, goBuildTarget} {
 			if overlaps(target, reserved) {
 				return fmt.Errorf("reserved guest target: %s", target)
 			}

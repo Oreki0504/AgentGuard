@@ -20,14 +20,19 @@ func TestBootstrapWireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := []byte("/\x00/bin/sh\x00\x00-c\x00printf ok\x00A=1\x00EMPTY=\x00")
-	// Literal independent header for the documented C protocol: version 1,
-	// payload length 35, argc 4, envc 2.
-	header, err := hex.DecodeString("4147424f4f540001000000230000000400000002")
+	// Literal independent header for the documented C protocol: version 2,
+	// payload length 35, argc 4, envc 2, Shell profile.
+	header, err := hex.DecodeString("4147424f4f54000200000023000000040000000200000000")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(data, append(header, payload...)) {
 		t.Fatalf("wrong C contract bytes: %x", data)
+	}
+	c.GoRoot, c.GoCache = "/opt/approved-go", "/tmp/approved-cache"
+	header[23] = 1
+	if data, err := encodeBootstrapConfig(c); err != nil || !bytes.Equal(data, append(header, payload...)) {
+		t.Fatalf("wrong Go profile contract bytes: %x, err: %v", data, err)
 	}
 }
 
@@ -150,5 +155,57 @@ func TestCopyApprovedFileRejectsReplacement(t *testing.T) {
 	data, err := os.ReadFile(target)
 	if err != nil || string(data) != "existing" {
 		t.Fatal("existing file changed")
+	}
+}
+
+func TestCopyApprovedFileSetsOnlyGuestMode(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "source")
+	if err := os.WriteFile(name, []byte("tool"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	target := filepath.Join(dir, "copy")
+	if err := copyApprovedFile(source, target); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{name: 0600, target: 0755} {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+			t.Errorf("mode for %s, want %o, got %v (%v)", path, want, info, err)
+		}
+	}
+}
+
+func TestApprovedCopiesBeforeProviderDispatch(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "tool")
+	files := []File{{Source: file, Target: "/bin/sh"}}
+	if err := checkCopies(files); err == nil {
+		t.Fatal("accepted missing tool")
+	}
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies(files); err == nil {
+		t.Fatal("accepted empty tool")
+	}
+	if err := os.Truncate(file, maxApprovedFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies(files); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies([]File{files[0], files[0], files[0]}); err == nil {
+		t.Fatal("ignored rootfs size")
+	}
+	if err := os.Truncate(file, maxApprovedFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies(files); err == nil {
+		t.Fatal("accepted oversized tool")
 	}
 }

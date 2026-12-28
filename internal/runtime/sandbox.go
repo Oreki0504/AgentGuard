@@ -13,11 +13,12 @@ import (
 // restricted intent requires a Sandbox. Sandbox errors never fall back to
 // direct execution.
 type SandboxConfig struct {
-	Launcher       string
-	RootfsBase     string
-	StartupTimeout time.Duration
-	Files          []linux.File
-	Mounts         []linux.BindMount
+	Launcher        string
+	RootfsBase      string
+	StartupTimeout  time.Duration
+	Files           []linux.File
+	Mounts          []linux.BindMount
+	goRoot, goCache string // private task mappings only
 }
 
 func validateLauncher(name string) error {
@@ -33,5 +34,6 @@ func (s SandboxConfig) launchConfig(id string, spec workload.Spec, lifecycle Lif
 		Argv: append([]string{spec.Command}, spec.Args...), Env: append([]string{}, spec.Env...),
 		WorkingDir: dir, Rootfs: rootfs, StartupTimeout: s.StartupTimeout,
 		OnGuestExit: lifecycle.OnGuestExit, TerminationGrace: lifecycle.TerminationGrace,
+		GoRoot: s.goRoot, GoCache: s.goCache,
 		Files: append([]linux.File(nil), s.Files...), Mounts: append([]linux.BindMount(nil), s.Mounts...)}
 }

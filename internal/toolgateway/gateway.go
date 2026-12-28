@@ -301,6 +301,9 @@ func (g *Gateway) record(kind audit.EventType, result ToolResult, event audit.Ev
 		outcome = "runtime_invoked"
 	}
 	var detail string
+	if e := result.Execution; kind == audit.EventToolCompleted && e != nil {
+		event.Duration = e.Duration
+	}
 	if e := result.Execution; kind == audit.EventToolCompleted && e != nil && result.Outcome == CleanupFailed {
 		event.CleanupFailed, event.ResourcesRetained = e.CleanupFailed, e.ResourcesRetained
 		detail = fmt.Sprintf("cleanup_failed=%t,resources_retained=%t", e.CleanupFailed, e.ResourcesRetained)

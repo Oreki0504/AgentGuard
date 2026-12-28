@@ -73,18 +73,20 @@ retains ownership of startup deadlines and cancellation.
 
 | Offset | Encoding |
 | --- | --- |
-| 0–7 | Bytes `41 47 42 4f 4f 54 00 01` (`AGBOOT`, NUL, version 1) |
-| 8–11 | Big-endian uint32 payload byte length, excluding 20-byte header |
+| 0–7 | Bytes `41 47 42 4f 4f 54 00 02` (`AGBOOT`, NUL, version 2) |
+| 8–11 | Big-endian uint32 payload byte length, excluding 24-byte header |
 | 12–15 | Big-endian uint32 argc (1–256) |
 | 16–19 | Big-endian uint32 envc (0–256) |
-| 20 onward | NUL-terminated working directory, argc arguments, envc environment entries |
+| 20–23 | Big-endian uint32 profile bits. Bit 0 enables Go. Other bits must be zero. |
+| 24 onward | NUL-terminated working directory, argc arguments, envc environment entries |
 
 All bytes must be consumed. The working directory and argv[0] must be clean
 absolute paths. Environment keys must be nonempty and unique, with `=` as the
 separator, matching the existing Go configuration rules. Embedded NULs cannot
 be part of a field. Empty arguments and empty environment values are allowed.
-The Go encoder enforces these bounds before starting Bootstrap. Its C wire
-version remains 1; the outer JSON launcher/status protocol is version 3.
+The Go encoder enforces these bounds before starting Bootstrap. The outer
+JSON launcher and status protocol is version 4. Install the Launcher,
+Bootstrap and AppArmor profile together. Old frames are rejected.
 
 Both Bootstrap and Guest must be native ELF executables on a real read-only,
 nosuid, nodev, executable mount. Each path component is opened with no symlink
@@ -94,8 +96,9 @@ fixed entry. Guest cannot be another path to that inode. Shell scripts are
 invoked via an approved ELF shell, e.g. `/bin/sh -c ...`; they are not accepted
 as the initial executable. PID1 must prepare the complete approved executable
 and dependency set on the immutable layer, with separate writable mounts.
-Old Phase 2B launcher/client combinations do not meet this contract; the outer
-v2 protocol rejects mixed-version components.
+The initial executable still comes from an approved file mapping. Only the
+Go layout adds read-only executable tools at `/opt/go` and a separate
+writable executable `/build` for subsequent compiler and test processes.
 
 All five capability sets must be zero and the Bootstrap must have one thread.
 Standard streams may be pipes, regular files, or `/dev/null`, with appropriate
@@ -121,8 +124,10 @@ do not credit AppArmor for closing them.
 NNP is set and read back after Cx; libseccomp installs an amd64 default-EPERM
 allowlist with bad-architecture kill. Namespace/ptrace clone flags are rejected;
 clone3 returns ENOSYS to permit libc's constrained-clone fallback. fcntl,
-arch_prctl, prlimit64 and prctl have argument constraints. Networking, mount,
-ptrace, BPF, keyring, unshare, and seccomp policy changes are absent. Filesystem
+arch_prctl, prlimit64 and prctl have argument constraints. The Go bit adds
+shared, exclusive and unlock operations for `flock`. Guests cannot create sockets.
+Mount, ptrace, BPF,
+keyring, unshare and policy changes remain unavailable. Filesystem
 syscalls rely on read-only mounts and AppArmor for object authorization; the
 allowlist does not itself authorize paths. Additional workloads and their
 dependencies need compatibility testing under the actual confinement policy;

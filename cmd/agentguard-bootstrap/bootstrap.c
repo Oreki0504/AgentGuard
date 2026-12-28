@@ -24,9 +24,13 @@
 #define CONFIG_FD 3
 #define MAX_CONFIG (64 * 1024)
 #define MAX_STRINGS 256
+#define HEADER_SIZE 24
+#define PROFILE_SHELL 0
+#define PROFILE_GO 1
 
 struct config {
     char data[MAX_CONFIG];
+    uint32_t profile;
     char *cwd;
     char *argv[MAX_STRINGS + 1];
     char *env[MAX_STRINGS + 1];
@@ -80,14 +84,16 @@ static char *take_string(char **cursor, const char *end)
 
 static void parse_config(struct config *c, size_t n)
 {
-    const unsigned char magic[8] = {'A', 'G', 'B', 'O', 'O', 'T', 0, 1};
+    const unsigned char magic[8] = {'A', 'G', 'B', 'O', 'O', 'T', 0, 2};
     const unsigned char *header = (const unsigned char *)c->data;
-    require(n >= 20 && n <= MAX_CONFIG && memcmp(header, magic, 8) == 0,
+    require(n >= HEADER_SIZE && n <= MAX_CONFIG && memcmp(header, magic, 8) == 0,
             "config header");
     uint32_t argc = be32(header + 12), envc = be32(header + 16);
-    require(be32(header + 8) == n - 20 && argc > 0 &&
+    require(be32(header + 8) == n - HEADER_SIZE && argc > 0 &&
             argc <= MAX_STRINGS && envc <= MAX_STRINGS, "config bounds");
-    char *cursor = c->data + 20;
+    c->profile = be32(header + 20);
+    require((c->profile & ~PROFILE_GO) == 0, "config profile");
+    char *cursor = c->data + HEADER_SIZE;
     const char *end = c->data + n;
     c->cwd = take_string(&cursor, end);
     require(clean_path(c->cwd), "config directory");
@@ -116,7 +122,7 @@ static void read_config(struct config *c)
     require(flags >= 0 && !(flags & O_PATH) &&
             (flags & O_ACCMODE) == O_RDONLY &&
             fstat(CONFIG_FD, &st) == 0 && S_ISREG(st.st_mode) &&
-            st.st_nlink == 0 && st.st_size >= 20 && st.st_size <= MAX_CONFIG,
+            st.st_nlink == 0 && st.st_size >= HEADER_SIZE && st.st_size <= MAX_CONFIG,
             "config descriptor");
     /* This is a completed local regular file, not a stream. A short read fails
      * closed; retry only EINTR, before any bytes have been returned. */
@@ -300,7 +306,7 @@ static void close_descriptors(void)
             "descriptor scan close");
 }
 
-static scmp_filter_ctx prepare_filter(void)
+static scmp_filter_ctx prepare_filter(uint32_t profile)
 {
     require(seccomp_arch_native() == SCMP_ARCH_X86_64, "filter architecture");
     scmp_filter_ctx filter = seccomp_init(SCMP_ACT_ERRNO(EPERM));
@@ -342,6 +348,15 @@ static scmp_filter_ctx prepare_filter(void)
     };
     for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
         require(seccomp_rule_add(filter, SCMP_ACT_ALLOW, calls[i], 0) == 0, "filter rule");
+    }
+    /* cmd/go takes advisory locks while reading and updating module files.
+     * Only the Go profile may lock files, subject to AppArmor's k rules. */
+    if (profile & PROFILE_GO) {
+        const int ops[] = {LOCK_SH, LOCK_EX, LOCK_UN};
+        for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+            require(seccomp_rule_add(filter, SCMP_ACT_ALLOW, SCMP_SYS(flock), 1,
+                    SCMP_A1(SCMP_CMP_EQ, ops[i])) == 0, "filter flock");
+        }
     }
     const unsigned long namespaces = CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET |
         CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWTIME;
@@ -387,7 +402,7 @@ int main(int argc, char **argv, char **env)
     read_config(&c);
     verify_executables(c.argv[0]);
     require(chdir(c.cwd) == 0, "working directory");
-    scmp_filter_ctx filter = prepare_filter();
+    scmp_filter_ctx filter = prepare_filter(c.profile);
     close_descriptors();
     install_filter(filter);
     /* No allocator/stdio cleanup after filter load. exec discards the context.

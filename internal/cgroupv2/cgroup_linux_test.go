@@ -16,6 +16,26 @@ import (
 	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
 
+func TestMemoryPeak(t *testing.T) {
+	g := &Group{path: t.TempDir()}
+	if _, err := g.MemoryPeak(); err == nil {
+		t.Fatal("missing counter reported as zero")
+	}
+	for _, input := range []string{"-1\n", "max\n", "4194304\n"} {
+		if err := os.WriteFile(filepath.Join(g.path, "memory.peak"), []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		peak, err := g.MemoryPeak()
+		if input == "4194304\n" {
+			if err != nil || peak != 4194304 {
+				t.Fatal(peak, err)
+			}
+		} else if err == nil {
+			t.Fatal("invalid counter accepted")
+		}
+	}
+}
+
 func TestCreateAndRemove(t *testing.T) {
 	root := t.TempDir()
 

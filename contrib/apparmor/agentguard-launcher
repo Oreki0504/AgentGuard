@@ -1,4 +1,4 @@
-# Phase 2C: fixed Bootstrap Cx, scoped exec observer, readonly executable layer.
+# Fixed Bootstrap Cx, scoped exec observer and host-selected Go layout.
 # Installation/reload requires separate operator authorization.
 abi <abi/5.0>,
 include <tunables/global>
@@ -36,10 +36,18 @@ profile agentguard-launcher /usr/local/libexec/agentguard-launcher flags=(attach
   /lib{,64}/** mr,
   owner /tmp/agentguard-rootfs-*/ rw,
   owner /tmp/agentguard-rootfs-*/** rw,
+  # Reopen and verify an approved installation directory. Its root can
+  # belong to the administrator, including on the staged bind mount.
+  /{opt,usr/local}/ r,
+  /{opt,usr/local}/**/ r,
+  /tmp/agentguard-rootfs-*/opt/go/ r,
   mount options=(rw, rprivate) -> /,
   mount fstype=tmpfs options=(rw, nosuid, nodev) -> /tmp/agentguard-rootfs-*/,
   mount fstype=tmpfs options=(rw, nosuid, nodev, noexec) -> /tmp/agentguard-rootfs-*/{tmp,workspace}/,
+  mount fstype=tmpfs options=(rw, nosuid, nodev) -> /tmp/agentguard-rootfs-*/build/,
   mount options=(rw, bind) /{home,tmp}/** -> /tmp/agentguard-rootfs-*/**,
+  mount options=(rw, bind) /{opt,usr/local}/** -> /tmp/agentguard-rootfs-*/opt/go/,
+  mount options=(ro, remount, bind, nosuid, nodev) -> /tmp/agentguard-rootfs-*/opt/go/,
   mount options=(rw, remount, bind, nosuid, nodev, noexec) -> /tmp/agentguard-rootfs-*/**,
   mount options=(ro, remount, bind, nosuid, nodev, noexec) -> /tmp/agentguard-rootfs-*/**,
   mount fstype=proc options=(ro, nosuid, nodev, noexec) -> /tmp/agentguard-rootfs-*/proc/,
@@ -52,6 +60,8 @@ profile agentguard-launcher /usr/local/libexec/agentguard-launcher flags=(attach
   # These are private mount paths after pivot_root. No executable permission.
   owner /tmp/** rw,
   /workspace/ r,
+  /build/ r,
+  /cache/go/ r,
   /.agentguard/ r,
   /.agentguard/bootstrap rCx -> workload,
 
@@ -76,7 +86,19 @@ profile agentguard-launcher /usr/local/libexec/agentguard-launcher flags=(attach
     /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
     /dev/null rw,
     /workspace/ rw,
-    /workspace/** rw,
+    # The Go profile alone may take advisory locks through seccomp.
+    /workspace/** rwk,
+    # These paths are reserved for the Go profile by the launcher.
+    /opt/ r,
+    /opt/go/ r,
+    /opt/go/** r,
+    /opt/go/bin/{go,gofmt} rix,
+    /opt/go/pkg/tool/linux_amd64/{asm,compile,link,vet} rix,
+    /cache/ r,
+    /cache/go/ rw,
+    /cache/go/** rwk,
+    /build/ rw,
+    /build/** rwkix,
     /scratch/ rw,
     /scratch/** rw,
     /tmp/ rw,

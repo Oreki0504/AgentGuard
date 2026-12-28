@@ -235,7 +235,9 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 				if rootfs, err = allocateRootfs(sandbox.RootfsBase); err == nil {
 					// Prepare owns the pinned handle, including on failure.
 					launch.Rootfs = rootfs.path
-					if task && spec.Security.Workspace != workload.WorkspaceNone {
+					if task && launch.GoRoot != "" {
+						session, err = linux.PrepareGo(launch, bootstrap, ws.dir, ws.goRoot.dir, ws.goCache.dir)
+					} else if task && spec.Security.Workspace != workload.WorkspaceNone {
 						session, err = linux.PrepareWithWorkspace(launch, bootstrap, ws.dir)
 					} else {
 						session, err = linux.Prepare(launch, bootstrap)
@@ -427,6 +429,7 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 		_ = lc.stopProcesses(func() { r.signalGroup(group, syscall.SIGTERM) })
 	}
 
+	cleanupStart := time.Now()
 	var errs []error
 	if err := cgroupFile.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("close workload cgroup: %w", err))
@@ -445,12 +448,19 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 		r.record(audit.EventCleanupStarted, w.ID(), 0, "")
 	}
 	var final *cgroupv2.MemoryEvents
+	var peak *uint64
 	cleanupErr := r.cleanupGroup(group, !lc.emptied && !lc.completed, func() {
 		if events, err := group.MemoryEvents(); err == nil {
 			final = &events
 		}
+		if source, ok := group.(interface{ MemoryPeak() (uint64, error) }); ok {
+			if bytes, err := source.MemoryPeak(); err == nil {
+				peak = &bytes
+			}
+		}
 		lc.finalAncestors = lc.ancestorEvents()
 	}, rootfs)
+	cleanupDuration := time.Since(cleanupStart)
 
 	o := lc.classify(runErr, result.ExitCode, final)
 	result.CleanupFailed = errors.Join(errs...) != nil || cleanupErr != nil
@@ -496,7 +506,10 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 			if o.state == workload.StateFailed {
 				event = audit.EventWorkloadFailed
 			}
-			r.recordEvent(audit.Event{Type: event, WorkloadID: w.ID(), Reason: o.reason, Detail: o.detail})
+			r.recordEvent(audit.Event{
+				Type: event, WorkloadID: w.ID(), Reason: o.reason, Detail: o.detail,
+				MemoryPeakBytes: peak, CleanupDuration: cleanupDuration,
+			})
 		}
 	}
 	return result, errors.Join(errs...)
