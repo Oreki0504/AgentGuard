@@ -82,6 +82,7 @@ func main() {
 }
 
 const usage = `usage:
+  agentguard task --project DIR --input PATH --output NEW_DIR [flags] (--goal TEXT --model NAME | --script SCRIPT)
   agentguard login [--manual]
   agentguard models --auth chatgpt
   agentguard logout
@@ -97,6 +98,8 @@ func run(args []string, d deps) int {
 		return exitUsage
 	}
 	switch args[0] {
+	case "task":
+		return cmdTask(args[1:], d)
 	case "login", "logout", "models":
 		return cmdAuth(args, d)
 	case "version", "--version", "-version":

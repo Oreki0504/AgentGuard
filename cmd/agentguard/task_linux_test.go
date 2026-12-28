@@ -1,9 +1,95 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Oreki0504/AgentGuard/internal/modelgateway"
+	"github.com/Oreki0504/AgentGuard/internal/task"
 )
+
+func TestTaskCredentialRoute(t *testing.T) {
+	for _, tc := range []struct{ endpoint, env string }{
+		{"", "OPENAI_API_KEY"},
+		{modelgateway.OfficialEndpoint, "OPENAI_API_KEY"},
+		{"https://proxy.example/v1/responses", "AGENTGUARD_API_KEY"},
+		{"http://127.0.0.1:8070/responses", "AGENTGUARD_API_KEY"},
+	} {
+		c := task.Config{Endpoint: tc.endpoint}
+		get := func(key string) string {
+			if key != tc.env {
+				t.Fatalf("looked up %s for %s", key, tc.endpoint)
+			}
+			return "synthetic-key"
+		}
+		if err := bindCredential(t.Context(), &c, "api-key", get); err != nil {
+			t.Fatal(err)
+		}
+		if token, err := c.Credential(context.Background()); err != nil || token != "synthetic-key" || c.SIWC {
+			t.Fatal("wrong route")
+		}
+		if err := bindCredential(t.Context(), &task.Config{Endpoint: tc.endpoint}, "api-key", func(string) string { return "" }); err == nil {
+			t.Error("accepted absent key")
+		}
+	}
+	config := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	for _, mode := range []string{"chatgpt", "fallback"} {
+		c := task.Config{Endpoint: "https://proxy.example/responses"}
+		if err := bindCredential(t.Context(), &c, mode, func(string) string {
+			t.Fatal("unexpected fallback to key")
+			return ""
+		}); err == nil || c.Credential != nil {
+			t.Fatal("accepted custom ChatGPT route or unknown credential type")
+		}
+	}
+	if entries, err := os.ReadDir(config); err != nil || len(entries) != 0 {
+		t.Fatal("accessed the credential store before checking the route")
+	}
+}
+
+func TestTaskRejectsInvalidFlagsAndOverlaps(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	for _, flags := range [][]string{
+		{"--auth", "api-key"}, {"--max-turns", "1"}, {"--model", "a"},
+		{"--goal", "secret"}, {"--endpoint", "https://test.invalid/v1/responses"},
+		{"--context-window", "0"}, {"--unsafe-direct"}, {"--startup-timeout", "31s"},
+		{"--startup-timeout", "0s"}, {"--shell-timeout", "61m"}, {"--shell-timeout", "0"},
+		{"--deadline", "0s"}, {"--project", root}, {"--project", filepath.Join(root, "config/agentguard/credentials/inner")},
+		{"--output", filepath.Join(root, "config")}, {"--go-root", filepath.Join(root, "config/agentguard")},
+		{"--project", root + "/project/../other"}, {"--unknown=secret"},
+	} {
+		h := newHarness(t, hostWithMemory(8))
+		out := filepath.Join(root, "out")
+		args := []string{"task", "--project", filepath.Join(root, "project"), "--input", "f", "--output", out, "--script", "secret"}
+		if code := run(append(args, flags...), h.deps); code != exitUsage || h.direct != 0 || h.runtimes != 0 {
+			t.Fatalf("flags %q, code %d, message %q", flags, code, h.err.String())
+		}
+		if strings.Contains(h.out.String()+h.err.String(), "secret") {
+			t.Fatal("command or option echoed")
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatal("created output before validation")
+		}
+	}
+}
+
+func TestTaskHelpDoesNotLoadCredentials(t *testing.T) {
+	h := newHarness(t, hostWithMemory(2))
+	h.environ["AGENTGUARD_CGROUP_ROOT"] = ""
+	if code := run([]string{"task", "--help"}, h.deps); code != 0 || h.host.calls != 0 || h.err.Len() != 0 {
+		t.Fatal(code, h.err.String())
+	}
+	for _, name := range []string{"-goal", "-script", "-auth", "-input", "-go-root", "-max-turns", "-shell-timeout"} {
+		if !strings.Contains(h.out.String(), name) {
+			t.Errorf("missing help for %s", name)
+		}
+	}
+}
 
 func TestModelsRequiresExplicitChatGPTAccount(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

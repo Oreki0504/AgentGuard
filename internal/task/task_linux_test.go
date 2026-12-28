@@ -1,0 +1,308 @@
+package task
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Oreki0504/AgentGuard/internal/agent"
+	"github.com/Oreki0504/AgentGuard/internal/audit"
+	"github.com/Oreki0504/AgentGuard/internal/project"
+	"github.com/Oreki0504/AgentGuard/internal/toolgateway"
+)
+
+func owner(t *testing.T) string {
+	d := t.TempDir()
+	if err := os.Chmod(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func fixture(t *testing.T) Config {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note"), []byte("before\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return Config{Sandbox: Sandbox{Profile: Shell}, Project: dir, Selections: []string{"note"}, Timeout: time.Minute, Output: filepath.Join(owner(t), "out"), Scripts: []string{"first", "second"}}
+}
+
+func read(t *testing.T, dir, file string) string {
+	t.Helper()
+	name := filepath.Join(dir, file)
+	st, err := os.Stat(name)
+	if err != nil || st.Mode().Perm() != 0600 {
+		t.Fatal("missing or not private", file, err)
+	}
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func absent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unexpected retained file", path, err)
+	}
+}
+
+type fakeSession struct {
+	t                *testing.T
+	drained, cleaned bool
+	fail             string
+	cancel           func()
+}
+
+func (f *fakeSession) bind(ctx context.Context, b binding) (*session, error) {
+	t := f.t
+	if len(b.inputs) != 1 || string(b.inputs["note"]) != "before\n" {
+		t.Fatal("unexpected inputs")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "note")
+	if err := os.WriteFile(path, b.inputs["note"], 0600); err != nil {
+		t.Fatal(err)
+	}
+	var attempts uint64
+	return &session{scriptLimit: 1234, execute: func(ctx context.Context, req toolgateway.ShellRequest) toolgateway.ToolResult {
+		attempts++
+		res := toolgateway.ToolResult{Decision: toolgateway.Allow, RequestID: fmt.Sprintf("req-%d", attempts), WorkloadID: fmt.Sprintf("work-%d", attempts), Outcome: toolgateway.Succeeded, Execution: &toolgateway.Execution{GuestExited: true}}
+		if attempts == 1 {
+			res.Execution.ExitCode, res.Execution.Stderr, res.Outcome = 1, "private_test_marker", toolgateway.CommandFailed
+		} else if err := os.WriteFile(path, []byte("after\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		b.sink.Record(audit.Event{Gateway: "tool", Type: audit.EventToolCompleted, RequestID: res.RequestID, WorkloadID: res.WorkloadID, Detail: "private_test_marker"})
+		return res
+	}, drain: func(cancel bool) (toolgateway.TaskOutput, error) {
+		f.drained = true
+		if f.fail == "drain" {
+			return toolgateway.TaskOutput{}, errors.New("drain failed")
+		}
+		if f.fail == "export" {
+			if err := os.Symlink(path, filepath.Join(dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return toolgateway.TaskOutput{Path: dir, Attempts: attempts, Admitted: attempts, Partial: true}, nil
+	}, cleanup: func() error {
+		if !f.drained {
+			t.Fatal("cleanup before drain")
+		}
+		f.cleaned = true
+		if f.fail == "cleanup" {
+			return errors.New("volume failed")
+		}
+		if f.cancel != nil {
+			f.cancel()
+		}
+		return nil
+	}}, nil
+}
+
+func TestScriptedCleanupAndPublication(t *testing.T) {
+	for _, fault := range []string{"", "cancel", "drain", "cleanup", "export"} {
+		t.Run("fault_"+fault, func(t *testing.T) {
+			c := fixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &fakeSession{t: t, fail: fault}
+			if fault == "cancel" {
+				f.cancel = cancel
+			}
+			r, err := run(ctx, c, f.bind)
+			if !f.cleaned || !f.drained || !r.HadCommandFailures || r.Meter.ShellCalls != 2 || r.Independent != "not_run" {
+				t.Fatal(r, err)
+			}
+			if read(t, c.Project, "note") != "before\n" {
+				t.Fatal("modified host")
+			}
+			absent(t, filepath.Join(c.Output, ".pending"))
+			if !strings.Contains(read(t, c.Output, "observations.jsonl"), "private_test_marker") || strings.Contains(read(t, c.Output, "audit.jsonl"), "private_test_marker") {
+				t.Fatal("observation/audit mixup")
+			}
+			report := read(t, c.Output, "result/report.json")
+			if !strings.Contains(report, r.Status) {
+				t.Fatal(report)
+			}
+			switch fault {
+			case "":
+				if err != nil || r.Status != agent.Completed || r.Partial || r.Meter.Turns != 0 || r.Cleanup != "complete" {
+					t.Fatal(r, err)
+				}
+				diff := read(t, c.Output, "result/changes.patch")
+				if !strings.Contains(diff, "-before\n+after\n") {
+					t.Fatal(diff)
+				}
+				if _, err := run(ctx, c, f.bind); err == nil {
+					t.Fatal("overwrote output")
+				}
+			case "cancel":
+				if r.Status != agent.Canceled {
+					t.Fatal(r, err)
+				}
+			case "drain", "cleanup":
+				if r.Reason != "cleanup_failed" || r.Cleanup != "failed" || err == nil {
+					t.Fatal(r, err)
+				}
+			case "export":
+				if r.Reason != "export_failed" || err == nil {
+					t.Fatal(r, err)
+				}
+			}
+			if fault != "" {
+				absent(t, filepath.Join(c.Output, "result/changes.patch"))
+			}
+		})
+	}
+}
+
+func TestSetupCleanupFailure(t *testing.T) {
+	c := fixture(t)
+	r, err := run(t.Context(), c, func(context.Context, binding) (*session, error) {
+		return nil, errors.Join(errors.New("setup failed"), errCleanup)
+	})
+	if !errors.Is(err, errCleanup) || r.Status != agent.Failed || r.Cleanup != "failed" || r.Reason != "cleanup_failed" {
+		t.Fatal(r, err)
+	}
+	absent(t, filepath.Join(c.Output, "result/changes.patch"))
+}
+
+func TestTaskWithScriptedProvider(t *testing.T) {
+	for _, final := range []bool{false, true} {
+		t.Run(fmt.Sprintf("answer_%t", final), func(t *testing.T) {
+			c := fixture(t)
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				data, _ := io.ReadAll(r.Body)
+				if !strings.Contains(string(data), "Default command timeout: 43s.") {
+					t.Error("missing host command timeout")
+				}
+				if strings.Contains(string(data), "credential_marker") || strings.Contains(string(data), c.Project) || r.Header.Get("Authorization") != "Bearer credential_marker" {
+					t.Error("bad disclosure")
+				}
+				if n == 2 && !strings.Contains(string(data), "private_test_marker") {
+					t.Error("lost prior failure")
+				}
+				item := fmt.Sprintf(`{"type":"function_call","name":"shell","call_id":"provider_%d","arguments":"{\"script\":\"untrusted_script\",\"timeout_s\":null,\"workspace_access\":null}"}`, n)
+				if n == 2 && final {
+					item = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"owner_message"}]}`
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[%s]}}\n\n", item)
+			}))
+			defer srv.Close()
+			c.Scripts = nil
+			c.ShellTimeout = 43 * time.Second
+			c.Model, c.Endpoint, c.Goal, c.MaxTurns = "trial", srv.URL+"/responses", "private_goal", 2
+			c.Credential = func(context.Context) (string, error) { return "credential_marker", nil }
+			f := &fakeSession{t: t}
+			r, err := run(t.Context(), c, f.bind)
+			if err != nil || !r.CanPublish() || r.Answered != final || r.Partial == final || !f.cleaned || calls.Load() != 2 || r.Cleanup != "complete" || r.Meter.Turns != 2 {
+				t.Fatalf("%+v err %v", r, err)
+			}
+			if !final && (r.Reason != "max_turns" || r.LastTool == nil || r.LastTool.Outcome != toolgateway.Succeeded || !strings.Contains(read(t, c.Output, "result/changes.patch"), "+after")) {
+				t.Fatal("lost partial repair")
+			}
+			log := read(t, c.Output, "audit.jsonl")
+			for _, token := range []string{"credential_marker", "provider_", "private_", "owner_message", "untrusted_script", c.Project} {
+				if strings.Contains(log, token) {
+					t.Error("unsafe audit", token)
+				}
+			}
+			for _, line := range strings.Split(strings.TrimSpace(log), "\n") {
+				var e audit.Event
+				if json.Unmarshal([]byte(line), &e) != nil || e.SubjectID != r.SubjectID || e.TaskID != r.TaskID || e.PolicyVersion == "" {
+					t.Fatal("unbound event", line)
+				}
+			}
+			if strings.Count(log, "model_tool_link") != int(r.Attempts) {
+				t.Error("missing attempt link")
+			}
+			for _, file := range []string{"observations.jsonl", "result/report.json", "result/changes.patch", "manifest.json"} {
+				if strings.Contains(read(t, c.Output, file), "credential_marker") {
+					t.Fatal("token leak", file)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectedTaskNeverAsksForCredential(t *testing.T) {
+	for _, fault := range []string{"selection", "shell_bytes", "overlap", "storage", "go_release", "symlink"} {
+		t.Run(fault, func(t *testing.T) {
+			c := fixture(t)
+			c.Scripts = nil
+			c.Goal, c.Model, c.MaxTurns = "test", "trial", 2
+			c.Credential = func(context.Context) (string, error) {
+				t.Fatal("credential requested before task ready")
+				return "", nil
+			}
+			switch fault {
+			case "selection":
+				c.Selections = []string{".git"}
+			case "overlap":
+				c.Output = filepath.Join(c.Project, "out")
+			case "shell_bytes":
+				if err := os.Truncate(filepath.Join(c.Project, "note"), project.ShellImportBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			case "go_release":
+				c.Profile, c.GoRoot, c.GoVersion = Go, t.TempDir(), "go1.25.0"
+			case "symlink":
+				link := filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(t.TempDir(), link); err != nil {
+					t.Fatal(err)
+				}
+				c.Output = filepath.Join(link, "out")
+			}
+			r, err := run(t.Context(), c, func(context.Context, binding) (*session, error) {
+				if fault != "storage" {
+					t.Fatal("admitted invalid inputs")
+				}
+				return nil, errors.New("low storage")
+			})
+			if err == nil || r.Meter.Turns != 0 || r.CanPublish() {
+				t.Fatal(r, err)
+			}
+			absent(t, filepath.Join(c.Output, "result/changes.patch"))
+		})
+	}
+}
+
+func TestCommitNoReplaceOrLateCancellation(t *testing.T) {
+	for _, cancelTask := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		root := filepath.Join(owner(t), "owner")
+		o, err := newOutput(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cancelTask {
+			cancel()
+		} else if err := os.Mkdir(filepath.Join(root, "result"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		r := Report{Report: agent.Report{Status: agent.Completed}}
+		if err := o.commit(ctx, &r); err == nil {
+			t.Fatal("unexpected publication")
+		}
+		cancel()
+		o.close()
+		absent(t, filepath.Join(root, "result/report.json"))
+		absent(t, filepath.Join(root, ".pending"))
+	}
+}

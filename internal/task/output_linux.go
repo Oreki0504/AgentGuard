@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
+	"github.com/Oreki0504/AgentGuard/internal/agent"
 	"github.com/Oreki0504/AgentGuard/internal/project"
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
 	"golang.org/x/sys/unix"
@@ -97,4 +99,38 @@ func (o *output) stagePatch(ctx context.Context, snapshot *project.Snapshot, wor
 		return err
 	}
 	return errors.Join(snapshot.WritePatch(ctx, workspace, f), f.Sync(), f.Close())
+}
+
+func (o *output) commit(ctx context.Context, r *Report) error {
+	if !r.CanPublish() {
+		if err := unix.Unlinkat(int(o.stage.Fd()), "changes.patch", 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+	} else {
+		r.Candidate = "changes.patch"
+		r.Partial = r.Status == agent.BudgetExceeded
+	}
+	if err := writeJSON(o.stage, "report.json", r); err != nil {
+		return err
+	}
+	if err := o.stage.Sync(); err != nil {
+		return err
+	}
+	// Final gate before a single no-replace rename. Cancellation after a
+	// successful rename cannot turn an already-visible result into a failure.
+	if r.CanPublish() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+	}
+	fd := int(o.dir.Fd())
+	if err := unix.Renameat2(fd, ".pending", fd, "result", unix.RENAME_NOREPLACE); err != nil {
+		return err
+	}
+	o.stage.Close()
+	o.stage = nil
+	return nil
 }
