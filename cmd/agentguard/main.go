@@ -82,11 +82,14 @@ func main() {
 }
 
 const usage = `usage:
+  agentguard login [--manual]
+  agentguard models --auth chatgpt
+  agentguard logout
   agentguard run [flags] -- <command> [args...]
   agentguard doctor [--json] [--config PATH] [--cgroup-root PATH]
   agentguard version`
 
-// run dispatches subcommands. Only "run" checks the host minimum, so
+// run dispatches subcommands. Execution commands check the host minimum, so
 // "version" and "doctor" keep working on undersized hosts.
 func run(args []string, d deps) int {
 	if len(args) == 0 {
@@ -94,6 +97,8 @@ func run(args []string, d deps) int {
 		return exitUsage
 	}
 	switch args[0] {
+	case "login", "logout", "models":
+		return cmdAuth(args, d)
 	case "version", "--version", "-version":
 		printVersion(d.stdout)
 		return 0
