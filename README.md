@@ -6,11 +6,33 @@
 
 The project separates **security policy** from **enforcement** so that agent-controlled actions can be evaluated, constrained, isolated, and audited before they reach sensitive host capabilities.
 
-> **Status:** Early development.  
-> **Task workspaces and per-request access (3C)** passed host integration
-> tests on the Linux development machine. Each command runs in a fresh
-> restricted sandbox and can share files within its task.
-> See [`docs/TOOL_GATEWAY.md`](docs/TOOL_GATEWAY.md) for the in-process API and its limits.
+> **Native coding agent for Linux amd64.** The Go agent works on selected
+> project files in a disposable workspace. Each admitted shell call gets a
+> fresh sandbox. The owner receives a patch for review. See the
+> [native task guide](docs/NATIVE_AGENT.md) for setup and limits.
+
+## Try a native task
+
+Build and [install the matched sandbox](#building-and-testing-the-sandbox)
+first. Use a delegated cgroup v2 subtree and set `FUSE2FS_BIN` to the
+absolute path of a compatible fuse2fs. Run from the repository root.
+
+```sh
+owner=$(mktemp -d)
+systemd-run --user --scope -p Delegate=yes -- sh scripts/with-delegation.sh \
+  bin/agentguard task --project testdata/packing-labels \
+  --input labels.sh --input test.sh --output "$owner/trial" \
+  --script 'sh test.sh' \
+  --script 'sed "s|items / capacity|(items + capacity - 1) / capacity|" labels.sh > fixed && mv fixed labels.sh' \
+  --script 'sh test.sh'
+cat "$owner/trial/result/changes.patch"
+```
+
+This example uses no model. For an autonomous task, replace the script
+options with `--goal 'Fix the failing test without editing it' --model NAME`
+and [bind a credential](docs/MODEL_GATEWAY.md#model-access). Use a new output
+directory each time. Shell networking defaults to disabled. The provider
+can still receive project contents in tool results.
 
 ---
 
@@ -38,8 +60,8 @@ and host credentials out of reach.
 ## Architecture
 
 The target architecture has a **Control Plane** and an **Enforcement Plane**.
-The current Tool Gateway uses local static authorization. The unified Policy
-Engine follows acceptance of the three Gateways.
+The Model, Tool and Network Gateways each use local static authorization.
+The unified Policy Engine follows acceptance of all three.
 
 ```text
                      CONTROL PLANE
@@ -163,7 +185,7 @@ Controlled Workload
 Audit + Result
 ```
 
-The MVP will include:
+The execution core covers the following capabilities.
 
 - reliable process execution;
 - timeout and cancellation;
@@ -176,11 +198,9 @@ The MVP will include:
 - structured audit events;
 - adversarial security tests.
 
-In the [Phase 3G trial](docs/PHASE_3.md), a Pi session repaired a small
-offline shell project without permission prompts. An independent test
-checked the returned file in fresh read-only sandboxes.
-
-Network Gateway and Model Gateway are later phases.
+The [native agent](docs/NATIVE_AGENT.md) binds the Model Gateway and
+optional Network Gateway to the same task. The [repair harness](docs/NATIVE_AGENT.md#reproduce-the-repairs)
+checks Shell and Go patches in fresh offline sandboxes.
 
 ---
 
@@ -210,15 +230,14 @@ Development is incremental:
 Phase 0   Design Baseline
 Phase 1   Execution Core
 Phase 2   Workload + Linux Sandbox
-Phase 3   Tool Gateway MVP          <- Verified on the Linux script fixture
-Phase 4   Model Gateway MVP         <- Next
-Phase 5   Network Gateway MVP
+Phase 3   Tool Gateway MVP
+Phase 4   Native coding agent and Network Gateway
+Phase 5   Reserved
 Phase 6   Unified Policy Engine
 Phase 7   Unified Security Control Plane
 ```
 
-See the [roadmap](docs/ROADMAP.md) for milestones and the
-[Tool Gateway guide](docs/TOOL_GATEWAY.md) for current behavior and tests.
+See the [roadmap](docs/ROADMAP.md) for milestones and acceptance criteria.
 
 ---
 
@@ -239,10 +258,15 @@ AgentGuard is not intended to be:
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — component boundaries and system design
-- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — threats, trust assumptions, and expected controls
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — implementation order and acceptance criteria
-- [`docs/DESIGN_PRINCIPLES.md`](docs/DESIGN_PRINCIPLES.md) — project-wide engineering and security principles
+- [Native agent](docs/NATIVE_AGENT.md) — host setup, task profiles, limits and patch review
+- [Model Gateway](docs/MODEL_GATEWAY.md) — credentials, model selection and streamed responses
+- [Tool Gateway](docs/TOOL_GATEWAY.md) — authorization, task workspaces and shell execution
+- [Network Gateway](docs/NETWORK_GATEWAY.md) — controlled outbound access and proxy limits
+- [Bootstrap](docs/BOOTSTRAP.md) — sandbox installation, startup and rollback
+- [Architecture](docs/ARCHITECTURE.md) — component boundaries and system design
+- [Threat model](docs/THREAT_MODEL.md) — threats, trust assumptions, and expected controls
+- [Roadmap](docs/ROADMAP.md) — implementation order and acceptance criteria
+- [Design principles](docs/DESIGN_PRINCIPLES.md) — project-wide engineering and security principles
 
 ---
 
@@ -250,7 +274,7 @@ AgentGuard is not intended to be:
 
 AgentGuard is implemented in **Go** and primarily targets **Linux**.
 
-The first sandbox backend will use Linux security mechanisms directly.
+The sandbox uses Linux namespaces, AppArmor, seccomp and cgroup v2.
 
 ---
 
@@ -259,20 +283,11 @@ The first sandbox backend will use Linux security mechanisms directly.
 The [in-process Tool Gateway](docs/TOOL_GATEWAY.md) matches exact commands
 against operator rules and runs each in a fresh restricted sandbox. Managed
 workspaces retain files across commands. Attached projects default to
-read-only. [Phase 3C host tests](docs/PHASE_3C.md#host-verification) passed
-on 2026-12-19 for all three access modes, task isolation and cleanup.
+read-only. A denial starts no Workload.
 
-The host can also bind a managed task to an explicit shell rule. The
-[Pi integration](docs/PHASE_3.md#running-the-tests) exposes one shell tool.
-Each allowed call runs in a fresh Workload. Only staged workspace files
-persist. A denial starts no Workload and prompts nobody. A command defaults
-to 10 minutes with a 1-hour ceiling, configurable up to 24 hours. Task
-deadlines and call caps are opt-in. Native builds remain unverified.
-
-Phase 2 acceptance is complete on the tested Linux development host.
-On 2026-12-18 the installed Launcher and [Bootstrap](docs/BOOTSTRAP.md)
-enforced the `restricted` intent. The [Gateway integration test](docs/TOOL_GATEWAY.md#evidence-and-limits)
-verified denial and two successful executions under the fixed sandbox profile.
+Native tasks use a managed workspace and an explicit shell rule. The task
+has a deadline and can have a shell call cap. Model-backed tasks also
+require a positive turn limit. See [limits and cancellation](docs/NATIVE_AGENT.md#limits-and-cancellation).
 
 No production-ready security guarantees are currently provided.
 
@@ -312,14 +327,14 @@ paths must be canonical and contain no symlink components.
 
 ```sh
 go build -o bin/agentguard ./cmd/agentguard
-go build -o bin/agentguard-launcher ./cmd/agentguard-launcher
+CGO_ENABLED=0 go build -o bin/agentguard-launcher ./cmd/agentguard-launcher
 go test ./... -count=1
 go vet ./...
 go test -race ./... -count=1
 ```
 
 Build and install the independent Bootstrap using [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)
-before installing the matching v3 launcher. After reviewing `scripts/install-launcher.sh` and
+before installing the matching v4 launcher. After reviewing `scripts/install-launcher.sh` and
 `contrib/apparmor/agentguard-launcher`, a host administrator installs the
 root-owned launcher and its confined AppArmor profile:
 
@@ -337,7 +352,8 @@ selector; an unrestricted invocation runs all tests. Missing
 integration prerequisites produce explicit skips in ordinary test runs;
 explicit but invalid prerequisites fail. The scoped profile supports guest
 tools under `/bin`, workspace at `/workspace`, scratch at `/scratch`, and
-Runtime rootfs allocations directly under `/tmp`.
+Runtime rootfs allocations directly under `/tmp`. Native Go tasks also
+mount a read-only toolchain, task-private cache and executable build tmpfs.
 
 ### Using the CLI
 
@@ -466,14 +482,15 @@ Run `agentguard doctor` to see the effective value and source of every limit.
 
 ### Sandbox internals
 
-Phase 2C runs the fixed C Bootstrap after the Workload AppArmor transition.
+The Launcher runs the fixed C Bootstrap after the Workload AppArmor transition.
 It checks the enforce label, all five zero capability sets, readonly executable
 mounts and FD contract, then installs NNP and a default-deny seccomp filter.
 Go PID1 reports READY only after the expected Guest exec event and successful
-resume/detach. The outer launcher contract is v3; mixed versions fail
-closed. Direct execution remains an explicit separate Runtime configuration.
+resume/detach. The launcher uses protocol v4 with Bootstrap wire version 2.
+Every sandbox gets a private network namespace. Only a native task with
+explicit destinations can enable its loopback proxy. Native tasks always
+use the sandbox. The separate legacy `run` command retains direct mode.
 
-The independently built C artifact and installation are documented in
-[docs/BOOTSTRAP.md](docs/BOOTSTRAP.md). Selected lifecycle cases and the installed
-global-path Go Guest/descendant test passed on the development host. These checks
-do not establish compatibility or security for arbitrary workloads.
+See [Bootstrap installation](docs/BOOTSTRAP.md#build-and-installation)
+and [Tool Gateway tests](docs/TOOL_GATEWAY.md#testing-the-gateway) for
+build instructions and integration checks.

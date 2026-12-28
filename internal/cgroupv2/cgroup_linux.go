@@ -130,6 +130,16 @@ func Create(
 	return group, nil
 }
 
+// MemoryPeak is optional telemetry. Older kernels can enforce memory.max
+// without exposing the high water mark.
+func (g *Group) MemoryPeak() (uint64, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, "memory.peak"))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+}
+
 // MemoryEvents reads the group's current memory.events counters.
 func (g *Group) MemoryEvents() (MemoryEvents, error) {
 	data, err := os.ReadFile(filepath.Join(g.path, "memory.events"))

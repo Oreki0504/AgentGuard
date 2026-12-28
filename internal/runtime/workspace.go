@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -14,8 +15,10 @@ import (
 // Workspace pins a trusted task directory for the lifetime of its binding.
 // The Workload carries only the logical identity and authorized access.
 type Workspace struct {
-	id  string
-	dir *os.File
+	id      string
+	dir     *os.File
+	goRoot  *GoToolchain // borrowed from the trusted operator
+	goCache *Workspace
 }
 
 // OpenWorkspace rejects non-canonical paths and symlinks at any level.
@@ -35,6 +38,14 @@ func OpenWorkspace(id, path string) (*Workspace, error) {
 func (ws *Workspace) Check() error {
 	if ws == nil || ws.dir == nil {
 		return fmt.Errorf("missing workspace binding")
+	}
+	if ws.goRoot != nil {
+		if err := linux.CheckDirectory(ws.goRoot.dir); err != nil {
+			return err
+		}
+		if err := ws.goCache.CheckQuota(GoCacheBytes, GoCacheFiles); err != nil {
+			return err
+		}
 	}
 	return linux.CheckDirectory(ws.dir)
 }
@@ -79,7 +90,11 @@ func (ws *Workspace) Close() error {
 	if ws == nil || ws.dir == nil {
 		return os.ErrInvalid
 	}
-	return ws.dir.Close()
+	err := ws.dir.Close()
+	if ws.goCache != nil {
+		err = errors.Join(err, ws.goCache.Close())
+	}
+	return err
 }
 
 func rejectWorkspace(err error) error {
@@ -105,6 +120,10 @@ func (base *SandboxConfig) forWorkspace(intent workload.SecuritySpec, ws *Worksp
 	}
 	if err := ws.Check(); err != nil {
 		return nil, rejectWorkspace(err)
+	}
+	if ws.goRoot != nil && intent.Workspace != workload.WorkspaceNone {
+		s.goRoot = ws.goRoot.dir.Name()
+		s.goCache = ws.goCache.dir.Name()
 	}
 	path := ws.dir.Name()
 	inside := func(name string) bool {

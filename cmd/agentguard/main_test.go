@@ -139,7 +139,7 @@ func newHarness(t *testing.T, host *fakeHost) *cliHarness {
 
 func TestVersionWorksOnUndersizedHost(t *testing.T) {
 	h := newHarness(t, hostWithMemory(2))
-	if code := run([]string{"version"}, h.deps); code != 0 || !strings.Contains(h.out.String(), "launcher protocol: v3") {
+	if code := run([]string{"version"}, h.deps); code != 0 || !strings.Contains(h.out.String(), "launcher protocol: v4\nbootstrap protocol: v2\n") {
 		t.Fatalf("code=%d out=%q", code, h.out.String())
 	}
 	if h.host.calls != 0 {

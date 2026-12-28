@@ -34,6 +34,6 @@ func commit() string {
 
 // printVersion never inspects the host.
 func printVersion(w io.Writer) {
-	fmt.Fprintf(w, "agentguard %s\ncommit: %s\ngo: %s\nlauncher protocol: v%d\n",
-		version, commit(), goruntime.Version(), linux.Version)
+	fmt.Fprintf(w, "agentguard %s\ncommit: %s\ngo: %s\nlauncher protocol: v%d\nbootstrap protocol: v%d\n",
+		version, commit(), goruntime.Version(), linux.Version, linux.BootstrapVersion)
 }

@@ -61,6 +61,9 @@ func (t *task) guestOutput(text string) string {
 	if text == "" {
 		return ""
 	}
+	if t.shell != nil && t.shell.rule.GoToolchain != nil {
+		text = strings.ReplaceAll(text, t.shell.rule.GoCacheRoot, "/cache/go")
+	}
 	if strings.ContainsAny(t.path, " \\\t") {
 		escaped := strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`).Replace(t.path)
 		text = strings.ReplaceAll(text, escaped, "/workspace")
@@ -71,7 +74,7 @@ func (t *task) guestOutput(text string) string {
 // BindTask creates a private managed directory on first use. Only the trusted
 // host may bind a verified caller and task, or retrieve the result at close.
 func (g *Gateway) BindTask(subjectID, taskID string) (Binding, error) {
-	return g.bind(subjectID, taskID, managed, "", workload.WorkspaceReadWrite, nil)
+	return g.bind(context.Background(), subjectID, taskID, managed, "", workload.WorkspaceReadWrite, nil)
 }
 
 // AttachTask never substitutes managed storage for a missing project. The
@@ -89,12 +92,15 @@ func (g *Gateway) AttachTask(subjectID, taskID, path string, maxAccess workload.
 			return Binding{}, fmt.Errorf("attachment overlaps managed storage")
 		}
 	}
-	return g.bind(subjectID, taskID, attached, path, maxAccess, nil)
+	return g.bind(context.Background(), subjectID, taskID, attached, path, maxAccess, nil)
 }
 
-func (g *Gateway) bind(subjectID, taskID, source, path string, limit workload.WorkspaceAccess, opts *ShellTaskOptions) (Binding, error) {
-	if !g.ready() || !validID(subjectID) || !validID(taskID) {
+func (g *Gateway) bind(ctx context.Context, subjectID, taskID, source, path string, limit workload.WorkspaceAccess, opts *ShellTaskOptions) (Binding, error) {
+	if ctx == nil || !g.ready() || !validID(subjectID) || !validID(taskID) {
 		return Binding{}, fmt.Errorf("invalid trusted binding")
+	}
+	if err := ctx.Err(); err != nil {
+		return Binding{}, err
 	}
 	shell, err := g.shellBinding(subjectID, taskID, opts)
 	if err != nil {
@@ -134,7 +140,7 @@ func (g *Gateway) bind(subjectID, taskID, source, path string, limit workload.Wo
 	t.workspaceID = "ws-" + rand.Text()
 	t.source, t.maxAccess, t.shell = source, limit, shell
 	if source == managed {
-		err = g.provision(t, opts)
+		err = g.provision(ctx, t, opts)
 	} else {
 		err = g.openWorkspace(t, path, nil)
 	}
@@ -142,9 +148,9 @@ func (g *Gateway) bind(subjectID, taskID, source, path string, limit workload.Wo
 		return Binding{}, err
 	}
 	if shell != nil && !shell.deadline.IsZero() {
-		t.ctx, t.cancel = context.WithDeadline(context.Background(), shell.deadline)
+		t.ctx, t.cancel = context.WithDeadline(ctx, shell.deadline)
 	} else {
-		t.ctx, t.cancel = context.WithCancel(context.Background())
+		t.ctx, t.cancel = context.WithCancel(ctx)
 	}
 	t.state = active
 	return b, nil
@@ -157,6 +163,14 @@ func (g *Gateway) openWorkspace(t *task, path string, created os.FileInfo) error
 	}
 	if created != nil && !ws.Matches(created) {
 		return errors.Join(fmt.Errorf("managed workspace changed during creation"), ws.Close())
+	}
+	if t.shell != nil && t.shell.rule.GoToolchain != nil {
+		if g.policy.limit(t.shell.rule.preflight(), t) == workload.WorkspaceNone {
+			return errors.Join(fmt.Errorf("Go requires a workspace grant"), ws.Close())
+		}
+		if err := ws.EnableGo(t.shell.rule.GoToolchain, t.shell.rule.GoCacheRoot); err != nil {
+			return errors.Join(err, ws.Close())
+		}
 	}
 	if g.check != nil {
 		if err := g.check(g.policy.taskSpecs(t), sampleWorkloadID, ws); err != nil {

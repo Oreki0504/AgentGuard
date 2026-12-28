@@ -1,4 +1,8 @@
-# Tool Gateway authorization, task workspaces and shell execution (3B–3G)
+# Tool Gateway authorization, task workspaces and shell execution
+
+The [native agent](NATIVE_AGENT.md) calls the Tool Gateway in process.
+Only the host chooses the workspace, shell profile, network policy,
+deadline and optional call limit.
 
 The trusted Agent Runtime constructs an in-process Gateway from
 `internal/toolgateway` and calls `Execute` or `ExecuteShell`. Only the operator CLI
@@ -22,8 +26,9 @@ must be unique for the lifetime of a Gateway.
 environment, requested capabilities, optional `workspace_access` and an
 optional activity label. It cannot set subject/task/request/Workload IDs,
 policy, decisions, profiles, mounts, security mode or host execution flags.
-The [shell transport](../cmd/agentguard-shell/protocol.go) rejects
-unknown fields and keeps binding establishment separate from request decoding.
+For native tasks the [Model Gateway](MODEL_GATEWAY.md#dispatch-and-streaming)
+validates proposed shell arguments. The [agent loop](../internal/agent/loop.go)
+passes the script, access request and timeout to the existing task binding.
 
 The only supported capability is `command.execute`. A rule's `Resource`
 provides a safe logical label for audit. The agent can request a level of
@@ -58,7 +63,14 @@ file access but cannot specify the workspace identity or host path.
   releases the binding and reports an error with no output path if cleanup
   or managed directory identity cannot be confirmed.
 
-**Migrating a 3B integration.** Set the storage root before using `BindTask`.
+The Runtime holds an open directory descriptor for the task. It checks
+the directory at request validation and compares the descriptor sent to
+the Launcher with the original directory. The Launcher checks it again
+before mounting. A replacement directory cannot take over the binding.
+If attachment fails, the Gateway rejects the task without substituting
+an empty directory. Directory identity checks do not freeze file contents.
+
+**Workspace configuration.** Set the storage root before using `BindTask`.
 Leaving it empty supports attached tasks only. Set both policy and rule
 `MaxWorkspaceAccess` to permit file access. A zero maximum grants `none`.
 Gateway runs keep the approved executable and library files and discard all
@@ -80,8 +92,7 @@ Workload creation. `Evaluate` and `Execute` report the grant as `granted_access`
 | `read_only` | Task directory mounted read-only. Concurrent writers may change its contents. |
 | `read_write` | Changes persist in the bound directory, including direct edits to a writable attachment. |
 
-See the [workspace acceptance record](PHASE_3C.md) and the
-[Linux sandbox boundary](THREAT_MODEL.md#linux-sandbox-implementation-boundary).
+See the [Linux sandbox boundary](THREAT_MODEL.md#linux-sandbox-implementation-boundary).
 
 ## Static decision and execution
 
@@ -194,12 +205,11 @@ concurrent requests must be safe for concurrent calls. Runtime calls
 promptly even when its log destination stalls. The sink interface has
 no durable-write acknowledgment.
 
-The reference helper shares one [bounded stream](../internal/audit/stream.go)
-between Runtime and Gateway. Its single writer removes free-form `detail`
-and preserves event order. Call `Flush` outside execution hooks to confirm
-writes through the current command. Stop producers before calling `Close`.
-If a write stalls, the stream cancels the session. An uninterruptible
-writer may remain until the pipe closes or the helper exits.
+The [native task](../internal/task/audit.go) shares one [bounded stream](../internal/audit/stream.go)
+across the Runtime and Gateways. Its single writer removes free-form `detail`
+and preserves event order. Call `Flush` outside execution hooks. Stop
+producers before calling `Close`. A stalled write cancels the task. If
+the host cannot confirm audit delivery, it withholds the patch.
 
 ## Audit
 
@@ -221,21 +231,14 @@ including `cleanup_failed` and `resources_retained` when true. Gateway events om
 text, arguments, environment values, activity labels, stdout/stderr and raw
 error messages. Trusted identifiers and resource names must be safe to log.
 
-## Evidence and limits
+## Testing the gateway
 
-On 2026-12-18 both host tests passed on Ubuntu 26.04.1 LTS, Linux
-`7.0.0-34-generic` (amd64), with Go 1.26.8, cgroup v2 and the repository
-AppArmor profile. The installed Launcher and Bootstrap matched the local
-builds. The [Runtime test](../internal/runtime/sandbox_integration_test.go)
-observed the `restricted` Guest running under `agentguard-launcher//workload (enforce)`.
-The [Gateway test](../internal/toolgateway/integration_test.go) rejected
-an over-limit policy before admission, denied a changed argument with no
-Workload and ran the approved shell command twice with separate lifecycles.
-These results cover the fixed shell profile and static authorization.
-
-On 2026-12-19 both tests passed again along with the [3C host
-tests](PHASE_3C.md#host-verification). The new tests exercise concurrent
-modes, persistence, cancellation and directory replacement.
+The [workspace tests](../internal/toolgateway/workspace_integration_test.go)
+check file persistence, isolation between tasks, concurrent access modes,
+directory replacement, cancellation and cleanup. The
+[Runtime](../internal/runtime/sandbox_integration_test.go) and
+[Gateway](../internal/toolgateway/integration_test.go) integration tests
+check the restricted launch path and admission decisions.
 
 Tests exercise the public binding/evaluation/execution entry points with fake
 execution dependencies, and exercise the real Runtime's restricted-mode
@@ -261,6 +264,29 @@ the AppArmor profile's default rootfs location directly under `/tmp`.
 Ordinary test runs without both integration variables skip the host tests.
 Providing only one variable fails. Skips do not establish sandbox acceptance.
 
+## Native profile binding
+
+The native host supplies a managed copy of the admitted snapshot. The
+profile fixes `/workspace`, the shell, environment and per-Workload
+limits. The host can lower the binding to read-only for verification.
+The Go rule requires both a qualified toolchain and a separate private
+cache filesystem. Its script limit accounts for the larger fixed
+environment. It denies `workspace_access=none`. The Shell profile can
+grant an empty, temporary workspace for that access mode.
+
+With [controlled networking](NETWORK_GATEWAY.md) the Runtime checks that
+all policy rules belong to the same Task and subject as its Network Gateway.
+The trusted launch path supplies the proxy settings and assigned socket.
+The agent cannot replace either binding. A model tool request carries a provider
+call ID in conversation history. The local audit links the proposing
+model request to a fresh tool request ID. Only admission can allocate a
+Workload ID.
+
+The native host distinguishes a command that failed during a repair
+from an unanswered run. It retains prior failures in the private report.
+A candidate at turn exhaustion has `partial=true`. Every candidate
+requires independent review, even when the final command succeeded.
+
 ## Task-scoped shell
 
 The trusted host selects this mode with a [`ShellRule`](../internal/toolgateway/shell.go)
@@ -271,13 +297,15 @@ and attempts to rebind the task. An exact miss always ends in denial.
 
 A shell request supplies bounded script text, an optional workspace
 mode and an optional timeout. The Gateway constructs `/bin/sh -c` in
-`/workspace` with `PATH=/bin` and `LC_ALL=C`. The 16 KiB request limit
-includes the fixed command fields, leaving `MaxShellScriptBytes` (16,344)
-for the UTF-8 script. The Gateway checks the limits and actual launch
+`/workspace` with the profile's fixed environment. The 16 KiB request
+limit includes the fixed command fields. With `PATH=/bin` and `LC_ALL=C`,
+the base shell profile leaves `MaxShellScriptBytes` (16,344) for the
+UTF-8 script. `ShellRule.ScriptLimit()` accounts for additional environment
+entries. The Gateway checks the limits and actual launch
 frame for each new script before creating a Workload. A denied request
 returns a reason immediately. Later calls use the same task limits.
 
-### Shell task limits in 3E
+### Shell task limits
 
 The trusted host binds the limits once. By default the Gateway meters
 calls without imposing a task deadline or call cap. The host can enable
@@ -311,5 +339,5 @@ The host supplies a private, size- and inode-limited tmpfs or trusted FUSE
 filesystem. The Gateway checks the pin and total capacity before staging,
 admission and output handoff. A failed command marks the task output
 `Partial` even when a later call succeeds. Unconfirmed cleanup blocks
-further calls and withholds the workspace path. See the [Pi reference
-session](PHASE_3.md) for an executable example and its limits.
+further calls and withholds the workspace path. See the [scripted task](NATIVE_AGENT.md#try-a-task-without-a-model)
+for an example with multiple Workloads.

@@ -19,9 +19,21 @@ type ShellRule struct {
 	MaxWorkspaceAccess               workload.WorkspaceAccess
 	DefaultTimeout, MaxTimeout       time.Duration
 	MaxStorageBytes, MaxStorageFiles uint64
+	// Only the trusted host can attach a verified Go release and a private
+	// cache volume. The zero value preserves the Phase 3 shell profile.
+	GoToolchain *agruntime.GoToolchain
+	GoCacheRoot string
 }
 
 func (r *ShellRule) normalize() error {
+	if r.GoToolchain != nil {
+		if !cleanPath(r.GoCacheRoot) || r.GoCacheRoot == "/" ||
+			r.MaxStorageBytes > agruntime.GoWorkspaceBytes || r.MaxStorageFiles > agruntime.GoWorkspaceFiles {
+			return fmt.Errorf("invalid Go profile storage")
+		}
+	} else if r.GoCacheRoot != "" {
+		return fmt.Errorf("cache requires a Go toolchain")
+	}
 	if r.MaxTimeout == 0 {
 		r.MaxTimeout = agruntime.DefaultMaxTimeout
 	}
@@ -55,10 +67,26 @@ func shellCommand(script string) Command {
 		Env: []string{shellLocale, shellPath}}
 }
 
+func (r ShellRule) command(script string) Command {
+	cmd := shellCommand(script)
+	if r.GoToolchain != nil {
+		cmd.Env = []string{shellLocale, "PATH=/opt/go/bin:/bin", "GOROOT=/opt/go", "GOTMPDIR=/build", "GOCACHE=/cache/go", "GOTOOLCHAIN=local", "GOPROXY=off", "CGO_ENABLED=0", "GOWORK=off", "GOENV=off"}
+	}
+	return cmd
+}
+
+func (r ShellRule) ScriptLimit() int {
+	limit := MaxShellScriptBytes + len(shellLocale) + len(shellPath) + 2
+	for _, e := range r.command("").Env {
+		limit -= len(e) + 1
+	}
+	return limit
+}
+
 // Validate the largest allowed timeout and fixed invocation during setup.
 // The real script, including its encoded size, is checked separately.
 func (r ShellRule) preflight() Rule {
-	return Rule{SubjectID: r.SubjectID, TaskID: r.TaskID, Resource: r.Resource, Command: shellCommand(":"),
+	return Rule{SubjectID: r.SubjectID, TaskID: r.TaskID, Resource: r.Resource, Command: r.command(":"),
 		MaxWorkspaceAccess: r.MaxWorkspaceAccess, Limits: Limits{Timeout: r.MaxTimeout, Resources: r.Resources}}
 }
 
@@ -67,6 +95,7 @@ func (r ShellRule) preflight() Rule {
 type ShellTaskOptions struct {
 	MaxWorkspaceAccess workload.WorkspaceAccess
 	Inputs             map[string][]byte
+	Directories        []string
 	Deadline           time.Time // zero means no task deadline
 	MaxCalls           uint64    // zero means no cap
 }
@@ -83,10 +112,16 @@ type shellTask struct {
 // BindShellTask starts a single shell session. Rebinding is forbidden, even
 // for the same owner. Callers retain the original Binding through close.
 func (g *Gateway) BindShellTask(subjectID, taskID string, opts ShellTaskOptions) (Binding, error) {
+	return g.BindShellTaskContext(context.Background(), subjectID, taskID, opts)
+}
+
+// BindShellTaskContext also observes the host's cancellation while copying
+// selected inputs and for the lifetime of this binding.
+func (g *Gateway) BindShellTaskContext(ctx context.Context, subjectID, taskID string, opts ShellTaskOptions) (Binding, error) {
 	if !opts.MaxWorkspaceAccess.Valid() {
 		return Binding{}, fmt.Errorf("shell task requires an explicit workspace ceiling")
 	}
-	return g.bind(subjectID, taskID, managed, "", opts.MaxWorkspaceAccess, &opts)
+	return g.bind(ctx, subjectID, taskID, managed, "", opts.MaxWorkspaceAccess, &opts)
 }
 
 func (g *Gateway) shellBinding(subjectID, taskID string, opts *ShellTaskOptions) (*shellTask, error) {
@@ -147,10 +182,10 @@ func (g *Gateway) shellPolicy(t *task, req ShellRequest) (Evaluation, authorized
 	if duration <= 0 || duration > r.MaxTimeout {
 		return denyShell("invalid_timeout")
 	}
-	if len(req.Script) > MaxShellScriptBytes || strings.TrimSpace(req.Script) == "" {
+	if len(req.Script) > t.shell.rule.ScriptLimit() || strings.TrimSpace(req.Script) == "" {
 		return denyShell("invalid_request")
 	}
-	snap, err := snapshot(ToolRequest{Command: shellCommand(req.Script), Capabilities: []Capability{CommandExecution}, WorkspaceAccess: req.WorkspaceAccess})
+	snap, err := snapshot(ToolRequest{Command: t.shell.rule.command(req.Script), Capabilities: []Capability{CommandExecution}, WorkspaceAccess: req.WorkspaceAccess})
 	if err != nil {
 		return denyShell("invalid_request")
 	}
@@ -162,6 +197,11 @@ func (g *Gateway) shellPolicy(t *task, req ShellRequest) (Evaluation, authorized
 		mode = maximum
 	} else if ceiling(mode, maximum) != mode {
 		return denyShell("workspace_access_exceeded")
+	}
+	// A persistent build cache can contain project data. Never map it
+	// for a request with no workspace authority.
+	if mode == workload.WorkspaceNone && t.shell.rule.GoToolchain != nil {
+		return denyShell("workspace_required")
 	}
 	return Evaluation{Decision: Allow, Reason: "shell_rule", GrantedAccess: mode}, authorized{request: snap, rule: rule, workspaceID: t.workspaceID, access: mode}
 }

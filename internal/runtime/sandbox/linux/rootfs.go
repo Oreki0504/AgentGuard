@@ -12,17 +12,25 @@ import (
 // The Bootstrap source is pinned by Runtime and checked against the installed
 // image before namespace rootfs preparation. No direct-Guest layout is exposed.
 func prepareBootstrapRootfs(c Config, sources []*os.File, bootstrap *os.File) error {
+	return prepareProfileRootfs(c, sources, bootstrap, nil)
+}
+
+func prepareProfileRootfs(c Config, sources []*os.File, bootstrap *os.File, relay *loopbackRelay) error {
 	if bootstrap == nil {
 		return fmt.Errorf("missing trusted bootstrap")
 	}
 	if err := validateBootstrapConfig(c); err != nil {
 		return err
 	}
-	return prepareRootfsLayout(c, sources, bootstrap)
+	if c.Controlled != (relay != nil) {
+		return errors.New("wrong network profile")
+	}
+	return prepareRootfsLayout(c, sources, bootstrap, relay)
 }
 
-func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File) error {
-	if len(sources) != len(c.Files)+len(c.Mounts) {
+func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File, relay *loopbackRelay) error {
+	directories := c.directories()
+	if len(sources) != len(c.Files)+len(directories) {
 		return fmt.Errorf("incorrect source descriptor count")
 	}
 	info, err := os.Lstat(c.Rootfs)
@@ -57,6 +65,11 @@ func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File) error
 		if err := mountBootstrapWritableAreas(c); err != nil {
 			return err
 		}
+		if relay != nil {
+			if err := relay.prepare(c.Rootfs); err != nil {
+				return err
+			}
+		}
 	}
 	for i, file := range c.Files {
 		target := filepath.Join(c.Rootfs, file.Target)
@@ -67,7 +80,7 @@ func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File) error
 			return err
 		}
 	}
-	for i, m := range c.Mounts {
+	for i, m := range directories {
 		target := filepath.Join(c.Rootfs, m.Target)
 		if err := os.MkdirAll(target, 0700); err != nil {
 			return err
@@ -144,40 +157,56 @@ func prepareRootfsLayout(c Config, sources []*os.File, bootstrap *os.File) error
 	return nil
 }
 
+const maxApprovedFileBytes = 32 << 20
+
 func copyApprovedFile(source *os.File, target string) error {
-	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	n, copyErr := io.Copy(f, io.LimitReader(source, 32*1024*1024+1))
-	closeErr := f.Close()
+	n, copyErr := io.Copy(f, io.LimitReader(source, maxApprovedFileBytes+1))
 	if copyErr != nil {
-		return copyErr
+		return errors.Join(copyErr, f.Close())
 	}
-	if closeErr != nil {
-		return closeErr
+	if n > maxApprovedFileBytes {
+		return errors.Join(fmt.Errorf("approved tool too large"), f.Close())
 	}
-	if n > 32*1024*1024 {
-		return fmt.Errorf("approved tool too large")
+	// An inherited 0077 umask leaves dash unable to find subsequent tools
+	// on PATH. Set the mode only on this new copy in the private rootfs.
+	return errors.Join(f.Chmod(0755), f.Close())
+}
+
+type privateArea struct {
+	target  string
+	sizeMiB uint64
+	noexec  bool
+}
+
+func (c Config) privateAreas() []privateArea {
+	areas := []privateArea{{target: "/tmp", sizeMiB: 16, noexec: true}}
+	if c.GoRoot != "" {
+		areas[0].sizeMiB = 64
+		areas = append(areas, privateArea{target: goBuildTarget, sizeMiB: 512})
 	}
-	return nil
+	for _, mount := range c.Mounts {
+		if mount.Target == "/workspace" {
+			return areas
+		}
+	}
+	return append(areas, privateArea{target: "/workspace", sizeMiB: 16, noexec: true})
 }
 
 func mountBootstrapWritableAreas(c Config) error {
-	workspaceBound := false
-	for _, mount := range c.Mounts {
-		workspaceBound = workspaceBound || mount.Target == "/workspace"
-	}
-	for _, target := range []string{"/tmp", "/workspace"} {
-		dir := filepath.Join(c.Rootfs, target)
+	for _, area := range c.privateAreas() {
+		dir := filepath.Join(c.Rootfs, area.target)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return err
 		}
-		if target == "/workspace" && workspaceBound {
-			continue
+		flags := uintptr(syscall.MS_NOSUID | syscall.MS_NODEV)
+		if area.noexec {
+			flags |= syscall.MS_NOEXEC
 		}
-		if err := syscall.Mount("tmpfs", dir, "tmpfs",
-			syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "size=16m,mode=0700"); err != nil {
+		if err := syscall.Mount("tmpfs", dir, "tmpfs", flags, fmt.Sprintf("size=%dm,mode=0700", area.sizeMiB)); err != nil {
 			return err
 		}
 	}
@@ -185,9 +214,13 @@ func mountBootstrapWritableAreas(c Config) error {
 }
 
 func verifyBootstrapMounts(c Config) error {
-	check := func(target string, readOnly, noexec bool) error {
+	return checkBootstrapMounts(c, syscall.Statfs)
+}
+
+func checkBootstrapMounts(c Config, statfs func(string, *syscall.Statfs_t) error) error {
+	check := func(target string, readOnly, noexec bool, tmpfsMiB uint64) error {
 		var fs syscall.Statfs_t
-		if err := syscall.Statfs(target, &fs); err != nil {
+		if err := statfs(target, &fs); err != nil {
 			return err
 		}
 		flags := uint64(fs.Flags)
@@ -195,24 +228,27 @@ func verifyBootstrapMounts(c Config) error {
 			(flags&syscall.MS_RDONLY != 0) != readOnly || (flags&syscall.MS_NOEXEC != 0) != noexec {
 			return fmt.Errorf("unexpected mount flags for %s", target)
 		}
+		const tmpfsMagic = 0x01021994
+		if tmpfsMiB != 0 && (fs.Type != tmpfsMagic || fs.Frsize <= 0 ||
+			fs.Blocks == 0 || fs.Blocks != (tmpfsMiB<<20)/uint64(fs.Frsize)) {
+			return fmt.Errorf("unexpected tmpfs capacity for %s", target)
+		}
 		return nil
 	}
-	if err := check("/", true, false); err != nil {
+	if err := check("/", true, false, 64); err != nil {
 		return err
 	}
-	if err := check("/tmp", false, true); err != nil {
-		return err
-	}
-	workspaceReadOnly := false
-	for _, mount := range c.Mounts {
-		if mount.Target == "/workspace" {
-			workspaceReadOnly = mount.ReadOnly
-		}
-		if err := check(mount.Target, mount.ReadOnly, true); err != nil {
+	for _, area := range c.privateAreas() {
+		if err := check(area.target, false, area.noexec, area.sizeMiB); err != nil {
 			return err
 		}
 	}
-	return check("/workspace", workspaceReadOnly, true)
+	for _, mount := range c.directories() {
+		if err := check(mount.Target, mount.ReadOnly, !mount.toolchain, 0); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func reopenVerifiedDirectory(path string, pinned *os.File) (*os.File, error) {
@@ -246,7 +282,7 @@ func reopenVerifiedDirectory(path string, pinned *os.File) (*os.File, error) {
 
 func bindVerifiedDirectory(
 	pinned *os.File,
-	m BindMount,
+	m directoryMount,
 	target string,
 	verifyClose bool,
 ) (result error) {
@@ -265,5 +301,18 @@ func bindVerifiedDirectory(
 	// This FD was opened in the current mount namespace.
 	source := fmt.Sprintf("/proc/self/fd/%d", current.Fd())
 
-	return bindDirectory(source, target, m.ReadOnly)
+	if err := bindDirectory(source, target, m); err != nil {
+		return err
+	}
+	// A missing /opt/go bind would inherit the root's read-only executable
+	// flags. Verify the mounted object before releasing any source handles.
+	expected, err := current.Stat()
+	if err != nil {
+		return err
+	}
+	mounted, err := os.Stat(target)
+	if err != nil || !os.SameFile(expected, mounted) {
+		return fmt.Errorf("bound directory identity mismatch")
+	}
+	return nil
 }

@@ -99,7 +99,9 @@ Network Gateway ----> Internet / APIs
 Workload        ----> controlled egress ----> Network Gateway
 ```
 
-The **Agent Runtime sends capability requests to the appropriate Gateway**. The Policy Engine is logically above the Gateways, but it is not an inline transport hop for those requests. Instead, each Gateway submits a `PolicyQuery` and receives a `PolicyDecision` before enforcing the operation.
+This diagram describes the target control plane. The [native
+host](NATIVE_AGENT.md) binds local rules to the Model, Tool and Network
+Gateways before dispatch. Phase 6 will unify the policy decisions.
 
 The Network Gateway may appear in two roles:
 
@@ -307,7 +309,7 @@ Sandbox Runtime
 
 The Tool Gateway must not contain Linux isolation logic.
 
-In the [3C implementation](TOOL_GATEWAY.md), task bindings outlive individual
+[Task bindings](TOOL_GATEWAY.md#task-ownership-and-storage) outlive individual
 Workloads. The host verifies identity and provisions a managed directory or
 selects an attachment. The Gateway intersects operator, rule and binding
 limits. `SecuritySpec` carries a logical workspace ID and the granted mode.
@@ -317,9 +319,9 @@ admission and waits for cleanup before releasing the handle.
 
 ### Task-scoped execution
 
-In [3D](ROADMAP.md#phase-3d--task-scoped-shell-execution), the trusted host
-selects one mode when it binds the task. Existing tasks keep exact command
-matching. A separate rule can enable a restricted shell for a managed task.
+The trusted host selects one [execution mode](TOOL_GATEWAY.md#task-scoped-shell)
+when it binds the task. Exact rules match a fixed command. A separate
+rule can enable a restricted shell for a managed task.
 The binding fixes the owner, policy version, workspace and permitted limits.
 An unmatched exact command always ends in `DENY`.
 
@@ -329,67 +331,77 @@ directory and environment. It checks each request against the binding and
 policy, then validates the final spec before allocating a Workload. Only
 `ALLOW` can reach restricted execution. The caller cannot widen the binding.
 
-In [3E](ROADMAP.md#phase-3e--task-budgets-and-offline-development-tools),
-the host supplies quota-backed storage and a read-only tool set. It may
-bind an absolute task deadline or a call cap independently. The Tool Gateway
+For shell tasks the host supplies quota-backed storage and a read-only tool
+set. It can bind a task deadline or a call cap independently. The Tool Gateway
 meters attempts, serializes execution through cleanup and enforces any
-[configured task budgets](TOOL_GATEWAY.md#shell-task-limits-in-3e). Runtime
+[configured task budgets](TOOL_GATEWAY.md#shell-task-limits). Runtime
 enforces the timeout and resource limits on every Workload even when the
 task has neither optional budget.
 
-The [Pi adapter](PHASE_3.md) keeps the binding on the host and forwards tool calls.
-The host owns the Agent session, cancellation and spending policy. When it
-sets a deadline for the entire session, it must also stop model calls at
-that deadline. The Tool Gateway can only stop the work it controls.
-Phase 4 moves provider request and token accounting into the Model Gateway.
+The [native agent](NATIVE_AGENT.md) calls the Tool Gateway in process. The host
+pins a snapshot of selected files, verifies the profile, starts private
+storage and binds one subject and Task. An invocation can only request a
+script, an access mode within the ceiling and a bounded timeout. The host
+tracks model dispatches and shell admissions separately. The conversation
+stays in memory. Each command runs in a new sandbox.
 
 ---
 
 ## 9. Network Gateway
 
-The Network Gateway controls outbound network access.
+Every restricted Workload gets a fresh network namespace. Disabled is
+the default. A trusted operator may configure Controlled mode with exact
+hostname and port pairs. The Network Gateway is bound to a task and subject.
+It opens a private Unix listener for each Workload before launch.
 
-Potential controls include:
+Trusted namespace PID1 brings up loopback, listens on 127.0.0.1:18080,
+preconnects a finite pool of streams to that socket and hides the socket
+mount before Guest exec. The relay forwards bytes. Only the host evaluates
+destinations. All streams inherit the trusted identity of the listener.
 
-- destination allowlists;
-- destination denylists;
-- private-network restrictions;
-- loopback restrictions;
-- link-local restrictions;
-- cloud metadata protection;
-- domain/IP policy;
-- network auditing.
+Each stream accepts a single HTTP proxy request or CONNECT. The host checks
+the normalized authority, resolves an approved name, checks every IPv4 and
+IPv6 answer against local interfaces and prohibited ranges and dials a
+validated numeric address. A new connection requires its own authorization.
+The host enforces setup, idle and byte limits and never follows redirects.
+Shutdown cancels transfers, closes the listener and unlinks its socket.
 
-For Workload traffic, responsibilities are split:
-
-```text
-Sandbox Runtime
-    prevents bypass of the controlled path
-
-Network Gateway
-    decides what destinations are allowed
-
-Policy Engine
-    defines the policy
-```
+CONNECT can carry opaque bytes. An approved peer can forward traffic or
+receive project data. The gateway can attest to the immediate destination
+it dialed. It cannot inspect an inner TLS request. See the
+[Network Gateway guide](NETWORK_GATEWAY.md) for setup and transfer limits.
 
 ---
 
 ## 10. Model Gateway
 
-The Model Gateway mediates access to LLM providers.
+The Go agent supplies a goal, complete conversation items and a fresh
+developer meter. The host fixes a Responses endpoint, model, credential
+source, tool declaration, turn ceiling and deadline. A model-only gateway
+can disable tools. The host process makes provider requests independently
+of Workload networking. API keys are endpoint-specific. ChatGPT sign-in
+uses a host-only registration and a separately authorized plan grant.
+The [Model Gateway guide](MODEL_GATEWAY.md) covers the account, route and
+stream validation rules.
 
-Potential controls include:
+One in-flight request can consume one turn at dispatch. An upstream failure
+also consumes it. The gateway bounds encoded requests and streamed SSE
+data, validates item identities and assembled arguments, and returns a
+single action only after a completed response. A proposed shell call
+still requires Tool Gateway admission. The loop retains the original
+provider call ID in history and sends the matching observation.
 
-- provider allowlists;
-- model allowlists;
-- request limits;
-- token limits;
-- credential isolation;
-- usage auditing;
-- optional routing.
+A final text answer on the last permitted turn can complete the task. A
+shell action on that turn can also execute. Its observation is retained
+and the unanswered task closes with `budget_exceeded` and `max_turns`.
+The meter uses reported token totals, marks incomplete readings and
+shows context estimates. Spending and token counts have no stop action.
 
-The Model Gateway is not required for the initial MVP.
+The host drains all Workloads, prepares a patch in private staging,
+releases the volumes and pins, flushes audit and checks cancellation.
+One no-replace rename publishes a result directory. Only clean completion
+or clean turn exhaustion can publish a candidate. Verification uses a
+different task with a fresh copy of pristine tests and a read-only mount.
 
 ---
 
@@ -708,7 +720,7 @@ The Runtime validates the launch contract, pins the fixed trusted C Bootstrap,
 allocates an empty rootfs directory and pins authorized sources using descriptor
 traversal that rejects symlinks. Runner places the launcher in the Workload
 cgroup at process creation. The launcher validates its exact AppArmor enforce
-label and absence of stacking, then re-executes itself with user, mount and PID
+label and absence of stacking, then re-executes itself with user, mount, network and PID
 namespaces and explicit UID/GID mappings.
 
 Both launcher stages check that every required descriptor slot survived exec
@@ -738,9 +750,9 @@ The parent-to-Runtime and init-to-parent channels are independent. `OnStarted`
 only means the host launcher exists; `OnReady` advances the Workload to RUNNING
 after PID1 verifies the expected Guest PTRACE_EVENT_EXEC, matches its former
 TID and successfully detaches/resumes it. Bootstrap's initial exec stop is a
-separate event and cannot produce READY. The outer contract is version 3
-(adding GUEST_EXITED, EXIT.descendants_killed and the guest-exit policy);
-mixed-version components fail closed. Unexpected EOF after READY without EXIT
+separate event and cannot produce READY. The outer contract is version 4.
+It carries trusted Go and proxy configuration and uses Bootstrap protocol 2.
+Mixed versions fail closed. Unexpected EOF after READY without EXIT
 is `launcher_lost`; malformed messages are `protocol_error`. Failure to reach
 READY remains a startup failure. A guest nonzero exit is a normal FINISHED
 result, while launcher/init failure is FAILED.
@@ -808,32 +820,21 @@ attachment is generated from the production policy.
 
 ### Offline development and native builds
 
-The [offline project](PHASE_3.md) uses the existing launch path.
-The approved shell reads a project script
-from `/workspace` as input. The `noexec` mount still permits the shell to
-read and interpret the script. Edits to the bound workspace persist. Each
-call starts a new shell with its own `/tmp` and the host-configured working
-directory and environment.
+Both profiles share the [offline tool set](../internal/runtime/sandbox/linux/offline.go),
+a separate 64 MiB root tmpfs and a private noexec workspace. Interpreters
+can still read scripts on noexec mounts. In the native path the host
+formats one quota-backed filesystem per workspace and a separate one
+for the Go build cache. It checks mount flags, capacity and short-write
+behavior before use.
 
-Two separate constraints matter when expanding the tool set.
-
-- **Supplying tools.** The default [shell files](../internal/runtime/sandbox/linux/tools.go)
-  include only dash, its loader and libc. The [offline tool set](../internal/runtime/sandbox/linux/offline.go)
-  adds 14 read-only BusyBox mappings. The [launcher config](../internal/runtime/sandbox/linux/config.go)
-  accepts at most 32 files. The [rootfs builder](../internal/runtime/sandbox/linux/rootfs.go)
-  copies up to 32 MiB per file into a 64 MiB root. A full toolchain needs
-  a separate plan for provisioning read-only files within resource limits.
-- **Running build output.** A command such as `go test` needs to execute a
-  newly built binary. The current mount checks enforce `noexec` on `/tmp`
-  and `/workspace`. The [workload AppArmor profile](../contrib/apparmor/agentguard-launcher)
-  grants execution under `/bin`. One option to evaluate is a dedicated,
-  size-limited build directory that disappears with the Workload. Allowing
-  execution from a writable directory would change the current security
-  boundary. Review that change explicitly and test the mount checks,
-  AppArmor rules and installed Bootstrap and seccomp policy together.
-
-Keep the existing workspace and temporary mount protections for the
-script project. Native builds remain unverified.
+The Go profile verifies an operator-provisioned toolchain, pins it for
+the task and mounts it read-only at `/opt/go`. It qualifies that pin with
+a trusted offline build and test in an entirely separate task. Only the
+selected source snapshot and the private cache survive subsequent calls.
+Each Workload gets a new executable `/build` tmpfs. Ordinary directory
+mounts, the cache and `/tmp` stay noexec. The launcher, AppArmor profile,
+Bootstrap mount checks and syscall filter jointly enforce this distinction.
+See [limits and environment](NATIVE_AGENT.md#execution-profiles).
 
 ---
 
@@ -982,37 +983,21 @@ The Agent Runtime does not directly create AgentGuard-managed Workloads.
 
 ## 20. Workload Network Flow
 
-A Workload with:
+The implemented paths are independent.
 
 ```text
-network = controlled
+Host agent -> Model Gateway -> fixed Responses endpoint
+
+Disabled Workload -> isolated network namespace, no guest socket creation
+
+Controlled Workload -> loopback HTTP proxy -> assigned Unix stream
+                    -> Network Gateway -> checked numeric destination
 ```
 
-must not receive unrestricted host networking.
-
-Conceptually:
-
-```text
-Workload
-   |
-   v
-Sandbox Network Boundary
-   |
-   v
-Network Gateway
-   |
-   +---- PolicyQuery --------> Policy Engine
-   |                              |
-   |<--- PolicyDecision ----------+
-   |
-   +---- DENY
-   |
-   +---- ALLOW ----------------> Internet / API
-```
-
-The Sandbox Runtime guarantees that the controlled path cannot be bypassed.
-
-The Network Gateway remains the enforcement point and evaluates the destination using the Policy Engine's decision.
+The supervisor creates a fresh endpoint after the host has assigned a
+Workload ID. Network events use this identity and a host connection ID.
+Model and tool attempts have separate request IDs linked by the agent.
+A denial before tool admission has no Workload.
 
 ---
 
@@ -1127,7 +1112,6 @@ The following questions remain intentionally unresolved.
 - When should a Workload ID be allocated?
 - Should WorkloadSpec be persisted?
 - How should cleanup success be verified?
-- How should Workload identity propagate to the Network Gateway?
 
 ### Sandbox Runtime
 
@@ -1142,10 +1126,8 @@ The following questions remain intentionally unresolved.
 
 ### Network
 
-- Should controlled egress use a proxy?
-- Should every Workload receive a dedicated network namespace?
-- How should DNS rebinding and redirects be handled?
-- How should non-HTTP traffic be handled?
+- Which capabilities, if any, should be available beyond HTTP and CONNECT?
+- How should limits across simultaneous Tasks be set and accounted for?
 
 ### Audit
 

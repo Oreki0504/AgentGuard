@@ -36,6 +36,7 @@ func TestConfigRejectsUnsafeInputs(t *testing.T) {
 		"unbounded startup":      func(c *Config) { c.StartupTimeout = MaxStartupTimeout + 1 },
 		"root working traversal": func(c *Config) { c.WorkingDir = "/../" },
 		"v2 launch contract":     func(c *Config) { c.Version = 2 },
+		"v3 launch contract":     func(c *Config) { c.Version = 3 },
 		"unknown guest exit":     func(c *Config) { c.OnGuestExit = "ignore" },
 		"missing guest exit":     func(c *Config) { c.OnGuestExit = "" },
 		"grace too short":        func(c *Config) { c.TerminationGrace = MinTerminationGrace - 1 },
@@ -170,7 +171,7 @@ func TestLifecycleMessages(t *testing.T) {
 		{Version: Version, Type: MessageGuestExited},                    // no exit code
 		{Version: Version, Type: MessageReady, DescendantsKilled: true}, // only on EXIT
 		{Version: Version, Type: MessageGuestExited, ExitCode: &code, DescendantsKilled: true},
-		{Version: 2, Type: MessageExit, ExitCode: &code}, // mixed v2/v3
+		{Version: 3, Type: MessageExit, ExitCode: &code},
 	}
 	for _, m := range bad {
 		if err := m.Validate(); err == nil {

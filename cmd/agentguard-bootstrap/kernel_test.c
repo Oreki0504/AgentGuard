@@ -10,7 +10,7 @@
 
 static void rejected_filter(void)
 {
-    scmp_filter_ctx filter = prepare_filter();
+    scmp_filter_ctx filter = prepare_filter(PROFILE_SHELL);
     assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
     struct sock_filter allow = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     struct sock_fprog valid = {.len = 1, .filter = &allow};

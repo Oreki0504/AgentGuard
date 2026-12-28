@@ -37,23 +37,39 @@ type Event struct {
 	RequestedAccess string `json:"requested_access,omitempty"`
 	GrantedAccess   string `json:"granted_access,omitempty"`
 
-	Gateway       string `json:"gateway,omitempty"`
-	TaskID        string `json:"task_id,omitempty"`
-	RequestID     string `json:"request_id,omitempty"`
-	SubjectID     string `json:"subject_id,omitempty"`
-	Action        string `json:"action,omitempty"`
-	Resource      string `json:"resource,omitempty"`
-	PolicyID      string `json:"policy_id,omitempty"`
-	PolicyVersion string `json:"policy_version,omitempty"`
-	Decision      string `json:"decision,omitempty"`
-	Outcome       string `json:"outcome,omitempty"`
+	Gateway       string        `json:"gateway,omitempty"`
+	TaskID        string        `json:"task_id,omitempty"`
+	RequestID     string        `json:"request_id,omitempty"`
+	SubjectID     string        `json:"subject_id,omitempty"`
+	Action        string        `json:"action,omitempty"`
+	Resource      string        `json:"resource,omitempty"`
+	PolicyID      string        `json:"policy_id,omitempty"`
+	PolicyVersion string        `json:"policy_version,omitempty"`
+	Decision      string        `json:"decision,omitempty"`
+	Outcome       string        `json:"outcome,omitempty"`
+	Duration      time.Duration `json:"duration_ns,omitempty"`
 
-	CleanupFailed     bool `json:"cleanup_failed,omitempty"`
-	ResourcesRetained bool `json:"resources_retained,omitempty"`
+	Model         string `json:"model,omitempty"`
+	ToolRequestID string `json:"tool_request_id,omitempty"`
+	Turns         uint64 `json:"turns,omitempty"`
+	InputTokens   *int64 `json:"input_tokens,omitempty"`
+	OutputTokens  *int64 `json:"output_tokens,omitempty"`
+
+	CleanupFailed     bool          `json:"cleanup_failed,omitempty"`
+	ResourcesRetained bool          `json:"resources_retained,omitempty"`
+	MemoryPeakBytes   *uint64       `json:"memory_peak_bytes,omitempty"`
+	CleanupDuration   time.Duration `json:"cleanup_ns,omitempty"`
 
 	PID    int    `json:"pid,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	Detail string `json:"detail,omitempty"`
+
+	ConnectionID string `json:"connection_id,omitempty"`
+	Destination  string `json:"destination,omitempty"`
+	Port         uint16 `json:"port,omitempty"`
+	Address      string `json:"address,omitempty"`
+	BytesIn      int64  `json:"bytes_in,omitempty"`
+	BytesOut     int64  `json:"bytes_out,omitempty"`
 }
 
 // Sink receives events synchronously, including from runtime cleanup hooks.

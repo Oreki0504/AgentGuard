@@ -14,7 +14,7 @@ import (
 
 func namespaceAttributes() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
-		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID,
+		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNET,
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
@@ -101,7 +101,10 @@ func Launch(args []string) int {
 	if err := c.Validate(); err != nil {
 		return reportFailure(status, "config", "invalid launch configuration")
 	}
-	sourceCount := len(c.Files) + len(c.Mounts)
+	sourceCount := len(c.Files) + len(c.directories())
+	if c.Controlled {
+		sourceCount++
+	}
 	bootstrapFD := 5 + sourceCount
 	lifeline := bootstrapFD + 1
 	if !inheritedFDs(5, lifeline) {

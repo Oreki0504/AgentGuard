@@ -56,17 +56,19 @@ static void make_input(void)
 {
     memset(&input, 0, sizeof(input));
     const char payload[] = "/workspace\0/bin/sh\0-c\0printf ok\0A=1\0B=2";
-    memcpy(input.data, "AGBOOT\0\1", 8);
-    input_size = 20 + sizeof(payload);
+    memcpy(input.data, "AGBOOT\0\2", 8);
+    input_size = 24 + sizeof(payload);
     put32(input.data + 8, sizeof(payload));
     put32(input.data + 12, 3);
     put32(input.data + 16, 2);
-    memcpy(input.data + 20, payload, sizeof(payload));
+    put32(input.data + 20, PROFILE_SHELL);
+    memcpy(input.data + 24, payload, sizeof(payload));
 }
 static void parse(void) { parse_config(&input, input_size); }
 static void valid_input(void)
 {
     parse();
+    assert(input.profile == PROFILE_SHELL);
     assert(strcmp(input.cwd, "/workspace") == 0);
     assert(strcmp(input.argv[0], "/bin/sh") == 0 && input.argv[3] == NULL);
     assert(strcmp(input.env[1], "B=2") == 0 && input.env[2] == NULL);
@@ -183,7 +185,39 @@ static void config_writable(void)
     read_config(&input);
 }
 
-static void install(void) { install_filter(prepare_filter()); }
+static void install(void) { install_filter(prepare_filter(PROFILE_SHELL)); }
+static void go_locks(void)
+{
+    put32(input.data + 20, PROFILE_GO);
+    parse();
+    assert(input.profile == PROFILE_GO);
+    char path[] = "/tmp/agentguard-flock-test-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && unlink(path) == 0);
+    install_filter(prepare_filter(input.profile));
+    assert(syscall(SYS_flock, fd, LOCK_SH) == 0);
+    assert(syscall(SYS_flock, fd, LOCK_EX) == 0);
+    assert(syscall(SYS_flock, fd, LOCK_UN) == 0);
+    assert(syscall(SYS_flock, fd, LOCK_EX | LOCK_NB) == -1 && errno == EPERM);
+    assert(syscall(SYS_socket, AF_INET, SOCK_STREAM, 0) == -1 && errno == EPERM);
+    assert(syscall(SYS_socket, AF_UNIX, SOCK_STREAM, 0) == -1 && errno == EPERM);
+    assert(close(fd) == 0);
+}
+static void controlled_client(void)
+{
+    put32(input.data + 20, PROFILE_GO | PROFILE_CONTROLLED);
+    parse();
+    install_filter(prepare_filter(input.profile));
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
+    assert(s >= 0);
+    assert(listen(s, 1) == -1 && errno == EPERM);
+    assert(bind(s, NULL, 0) == -1 && errno == EPERM);
+    assert(close(s) == 0);
+    assert(socket(AF_UNIX, SOCK_STREAM, 0) == -1 && errno == EPERM);
+    assert(socket(AF_INET, SOCK_DGRAM, 0) == -1 && errno == EPERM);
+    assert(socket(AF_INET, SOCK_RAW, 0) == -1 && errno == EPERM);
+    assert(socket(AF_INET6, SOCK_STREAM, 0) == -1 && errno == EPERM);
+}
 static void denied_syscalls(void)
 {
     /* Prove this process can make the control syscall before our filter; an
@@ -193,6 +227,7 @@ static void denied_syscalls(void)
     assert(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
     assert(syscall(SYS_getpriority, 0, 0) == -1 && errno == EPERM);
     assert(syscall(SYS_socket, AF_INET, SOCK_STREAM, 0) == -1 && errno == EPERM);
+    assert(syscall(SYS_flock, -1, LOCK_SH) == -1 && errno == EPERM);
     /* Invalid arguments avoid creating a ring even if the policy regresses. */
     assert(syscall(SYS_io_uring_setup, 0, NULL) == -1 && errno == EPERM);
     assert(syscall(SYS_io_uring_enter, -1, 0, 0, 0, NULL, 0) == -1 && errno == EPERM);
@@ -237,15 +272,16 @@ int main(int argc, char **argv)
     const char *bad[] = {"", "relative", "//bin/sh", "/bin/../sh", "/bin/./sh", "/bin/"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) assert(!clean_path(bad[i]));
     make_input(); run("valid config", valid_input, 0);
-    input.data[7] = 2; run("unknown version", parse, 125);
+    input.data[7] = 1; run("obsolete version", parse, 125);
+    make_input(); put32(input.data + 20, 4); run("unknown profile", parse, 125);
     make_input(); input_size--; run("truncated frame", parse, 125);
     make_input(); put32(input.data + 12, UINT32_MAX); run("argument overflow", parse, 125);
     make_input(); put32(input.data + 16, UINT32_MAX); run("environment overflow", parse, 125);
     make_input(); put32(input.data + 12, 0); run("missing executable", parse, 125);
     make_input(); input.data[input_size - 1] = 'x'; run("unterminated string", parse, 125);
     make_input(); input.data[input_size - 4] = 'A'; run("duplicate environment", parse, 125);
-    make_input(); input.data[20] = '.'; run("relative cwd", parse, 125);
-    make_input(); input.data[input_size++] = 0; put32(input.data + 8, input_size - 20);
+    make_input(); input.data[24] = '.'; run("relative cwd", parse, 125);
+    make_input(); input.data[input_size++] = 0; put32(input.data + 8, input_size - 24);
     run("trailing string", parse, 125);
     make_input(); run("read-only anonymous config", config_descriptor, 0);
     run("config pipe rejected without blocking", config_pipe, 125);
@@ -283,6 +319,8 @@ int main(int argc, char **argv)
     for (fault = 1; fault <= 4; fault++) run("NNP/filter failure rejects exec", install, 125);
     fault = 0;
     run("default deny and constrained rules", denied_syscalls, 0);
+    make_input(); run("Go profile allows advisory locks and keeps sockets denied", go_locks, 0);
+    make_input(); run("controlled TCP clients only", controlled_client, 0);
     run("shell and child exec", shell_guest, 0);
     run("Go threads and Go/shell child exec", go_process, 0);
     run("failed exec", bad_exec, 125);

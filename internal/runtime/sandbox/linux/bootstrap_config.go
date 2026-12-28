@@ -10,8 +10,10 @@ import (
 
 const (
 	BootstrapPath       = "/usr/local/libexec/agentguard-bootstrap"
+	BootstrapVersion    = 2
 	bootstrapEntry      = "/.agentguard/bootstrap"
 	bootstrapMaxStrings = 256
+	bootstrapHeaderSize = 24
 )
 
 // validateBootstrapConfig checks the C contract without recursively validating
@@ -49,7 +51,7 @@ func encodeBootstrapConfig(c Config) ([]byte, error) {
 	if err := validateBootstrapConfig(c); err != nil {
 		return nil, err
 	}
-	size := 20
+	size := bootstrapHeaderSize
 	fields := append([]string{c.WorkingDir}, c.Argv...)
 	fields = append(fields, c.Env...)
 	for _, field := range fields {
@@ -58,11 +60,22 @@ func encodeBootstrapConfig(c Config) ([]byte, error) {
 		}
 		size += len(field) + 1
 	}
-	data := make([]byte, 20, size)
-	copy(data, "AGBOOT\x00\x01")
-	binary.BigEndian.PutUint32(data[8:12], uint32(size-20))
+	data := make([]byte, bootstrapHeaderSize, size)
+	copy(data, "AGBOOT")
+	binary.BigEndian.PutUint16(data[6:8], BootstrapVersion)
+	binary.BigEndian.PutUint32(data[8:12], uint32(size-bootstrapHeaderSize))
 	binary.BigEndian.PutUint32(data[12:16], uint32(len(c.Argv)))
 	binary.BigEndian.PutUint32(data[16:20], uint32(len(c.Env)))
+	// Only the approved Go layout selects the Go seccomp rules. The
+	// environment and the shell script cannot influence this field.
+	var profile uint32
+	if c.GoRoot != "" {
+		profile |= 1
+	}
+	if c.Controlled {
+		profile |= 2
+	}
+	binary.BigEndian.PutUint32(data[20:24], profile)
 	for _, field := range fields {
 		data = append(data, field...)
 		data = append(data, 0)

@@ -20,14 +20,54 @@ func TestBootstrapWireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := []byte("/\x00/bin/sh\x00\x00-c\x00printf ok\x00A=1\x00EMPTY=\x00")
-	// Literal independent header for the documented C protocol: version 1,
-	// payload length 35, argc 4, envc 2.
-	header, err := hex.DecodeString("4147424f4f540001000000230000000400000002")
+	// Literal independent header for the documented C protocol: version 2,
+	// payload length 35, argc 4, envc 2, Shell profile.
+	header, err := hex.DecodeString("4147424f4f54000200000023000000040000000200000000")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(data, append(header, payload...)) {
 		t.Fatalf("wrong C contract bytes: %x", data)
+	}
+	for _, profile := range []byte{1, 2, 3} {
+		cfg := c
+		cfg.Controlled = profile&2 != 0
+		if profile&1 != 0 {
+			cfg.GoRoot, cfg.GoCache = "/opt/approved-go", "/tmp/approved-cache"
+		}
+		header[23] = profile
+		if data, err := encodeBootstrapConfig(cfg); err != nil || !bytes.Equal(data, append(header, payload...)) {
+			t.Fatalf("wrong profile %d contract bytes: %x, err: %v", profile, data, err)
+		}
+	}
+}
+
+func TestControlledSessionRequiresAssignedSocket(t *testing.T) {
+	file, err := os.Open("/usr/bin/dash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	for _, tc := range []struct {
+		controlled bool
+		pin        *os.File
+	}{{true, nil}, {true, file}, {false, file}} {
+		cfg := testConfig(t)
+		cfg.Controlled, cfg.ProxyPin = tc.controlled, tc.pin
+		bootstrap, err := os.Open("/usr/bin/dash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, err := Prepare(cfg, bootstrap); err == nil {
+			s.Close()
+			t.Fatal("accepted missing, invalid or unexpected network endpoint")
+		}
+		if _, err := file.Stat(); err != nil {
+			t.Fatal("closed borrowed descriptor")
+		}
+		if _, err := bootstrap.Stat(); err == nil {
+			t.Fatal("leaked owned bootstrap descriptor")
+		}
 	}
 }
 
@@ -150,5 +190,57 @@ func TestCopyApprovedFileRejectsReplacement(t *testing.T) {
 	data, err := os.ReadFile(target)
 	if err != nil || string(data) != "existing" {
 		t.Fatal("existing file changed")
+	}
+}
+
+func TestCopyApprovedFileSetsOnlyGuestMode(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "source")
+	if err := os.WriteFile(name, []byte("tool"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	target := filepath.Join(dir, "copy")
+	if err := copyApprovedFile(source, target); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{name: 0600, target: 0755} {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+			t.Errorf("mode for %s, want %o, got %v (%v)", path, want, info, err)
+		}
+	}
+}
+
+func TestApprovedCopiesBeforeProviderDispatch(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "tool")
+	files := []File{{Source: file, Target: "/bin/sh"}}
+	if err := checkCopies(files); err == nil {
+		t.Fatal("accepted missing tool")
+	}
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies(files); err == nil {
+		t.Fatal("accepted empty tool")
+	}
+	if err := os.Truncate(file, maxApprovedFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies(files); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies([]File{files[0], files[0], files[0]}); err == nil {
+		t.Fatal("ignored rootfs size")
+	}
+	if err := os.Truncate(file, maxApprovedFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopies(files); err == nil {
+		t.Fatal("accepted oversized tool")
 	}
 }

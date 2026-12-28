@@ -13,6 +13,7 @@ import (
 	"github.com/Oreki0504/AgentGuard/internal/audit"
 	"github.com/Oreki0504/AgentGuard/internal/cgroupv2"
 	"github.com/Oreki0504/AgentGuard/internal/hostcheck"
+	"github.com/Oreki0504/AgentGuard/internal/networkgateway"
 	"github.com/Oreki0504/AgentGuard/internal/runner"
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
 	"github.com/Oreki0504/AgentGuard/internal/workload"
@@ -224,18 +225,40 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 
 	var rootfs *rootfsAllocation
 	var session *linux.Session
+	var proxy *networkgateway.Endpoint
+	abort := func(cause error) (runner.Result, error) {
+		_ = cgroupFile.Close()
+		closeErr := proxy.Close()
+		result, err := r.abortPreparing(w, group, rootfs, cause)
+		if closeErr != nil {
+			result.CleanupFailed = true
+			r.record(audit.EventCleanupFailed, w.ID(), 0, "network_cleanup")
+		}
+		return result, errors.Join(err, closeErr)
+	}
 	req := requestFromSpec(spec)
 	if sandbox != nil {
 		// Validate request paths before allocating host filesystem resources.
 		launch := sandbox.launchConfig(w.ID(), spec, lifecycleConfig, validationRootfs(sandbox.RootfsBase))
 		err := launch.Validate()
+		if err == nil && launch.Controlled {
+			if !task || ws == nil {
+				return abort(errors.New("controlled networking requires a task binding"))
+			}
+			proxy, err = sandbox.Network.Open(runCtx, w.ID())
+			if err == nil {
+				launch.ProxyPin = proxy.Pin()
+			}
+		}
 		if err == nil {
 			var bootstrap *os.File
 			if bootstrap, err = r.openBootstrap(); err == nil {
 				if rootfs, err = allocateRootfs(sandbox.RootfsBase); err == nil {
 					// Prepare owns the pinned handle, including on failure.
 					launch.Rootfs = rootfs.path
-					if task && spec.Security.Workspace != workload.WorkspaceNone {
+					if task && launch.GoRoot != "" {
+						session, err = linux.PrepareGo(launch, bootstrap, ws.dir, ws.goRoot.dir, ws.goCache.dir)
+					} else if task && spec.Security.Workspace != workload.WorkspaceNone {
 						session, err = linux.PrepareWithWorkspace(launch, bootstrap, ws.dir)
 					} else {
 						session, err = linux.Prepare(launch, bootstrap)
@@ -246,9 +269,8 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 			}
 		}
 		if err != nil {
-			_ = cgroupFile.Close()
 			r.record(audit.EventSandboxFailed, w.ID(), 0, "config")
-			return r.abortPreparing(w, group, rootfs, err)
+			return abort(err)
 		}
 		defer session.Close()
 		req = runner.Request{Command: sandbox.Launcher, ExtraFiles: session.ExtraFiles(),
@@ -259,8 +281,7 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 	req.Linux.CgroupFD = int(cgroupFile.Fd())
 
 	if err := runCtx.Err(); err != nil {
-		_ = cgroupFile.Close()
-		return r.abortPreparing(w, group, rootfs, err)
+		return abort(err)
 	}
 
 	// Runner hooks and status observations enter one queue. Only this Run
@@ -373,12 +394,11 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 	// Runner checks its context again before starting a child. A stop in
 	// that window still belongs to PREPARING and has no process to signal.
 	if w.State() == workload.StatePreparing && (result.TimedOut || result.Canceled) {
-		_ = cgroupFile.Close()
 		cause := context.Canceled
 		if result.TimedOut {
 			cause = context.DeadlineExceeded
 		}
-		return r.abortPreparing(w, group, rootfs, errors.Join(cause, runErr))
+		return abort(errors.Join(cause, runErr))
 	}
 
 	if session == nil && (runErr == nil || isWaitDelay(runErr)) {
@@ -427,7 +447,11 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 		_ = lc.stopProcesses(func() { r.signalGroup(group, syscall.SIGTERM) })
 	}
 
+	cleanupStart := time.Now()
 	var errs []error
+	if err := proxy.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("network cleanup: %w", err))
+	}
 	if err := cgroupFile.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("close workload cgroup: %w", err))
 	}
@@ -445,12 +469,19 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 		r.record(audit.EventCleanupStarted, w.ID(), 0, "")
 	}
 	var final *cgroupv2.MemoryEvents
+	var peak *uint64
 	cleanupErr := r.cleanupGroup(group, !lc.emptied && !lc.completed, func() {
 		if events, err := group.MemoryEvents(); err == nil {
 			final = &events
 		}
+		if source, ok := group.(interface{ MemoryPeak() (uint64, error) }); ok {
+			if bytes, err := source.MemoryPeak(); err == nil {
+				peak = &bytes
+			}
+		}
 		lc.finalAncestors = lc.ancestorEvents()
 	}, rootfs)
+	cleanupDuration := time.Since(cleanupStart)
 
 	o := lc.classify(runErr, result.ExitCode, final)
 	result.CleanupFailed = errors.Join(errs...) != nil || cleanupErr != nil
@@ -496,7 +527,10 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 			if o.state == workload.StateFailed {
 				event = audit.EventWorkloadFailed
 			}
-			r.recordEvent(audit.Event{Type: event, WorkloadID: w.ID(), Reason: o.reason, Detail: o.detail})
+			r.recordEvent(audit.Event{
+				Type: event, WorkloadID: w.ID(), Reason: o.reason, Detail: o.detail,
+				MemoryPeakBytes: peak, CleanupDuration: cleanupDuration,
+			})
 		}
 	}
 	return result, errors.Join(errs...)

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 const oPath = 0x200000
@@ -87,10 +89,27 @@ func PrepareWithWorkspace(c Config, bootstrap, pin *os.File) (*Session, error) {
 		}
 		return nil, fmt.Errorf("expected a single pinned workspace")
 	}
-	return prepare(c, bootstrap, pin)
+	return prepare(c, bootstrap, []*os.File{pin})
 }
 
-func prepare(c Config, bootstrap, pin *os.File) (*Session, error) {
+// PrepareGo borrows the trusted Task pins. The optional workspace pin
+// precedes the GOROOT and cache pins in the descriptor order. A missing
+// workspace mapping gives the Guest a private, temporary /workspace.
+func PrepareGo(c Config, bootstrap, workspacePin, rootPin, cachePin *os.File) (*Session, error) {
+	if c.GoRoot == "" || rootPin == nil || cachePin == nil {
+		if bootstrap != nil {
+			bootstrap.Close()
+		}
+		return nil, fmt.Errorf("expected pinned Go toolchain and cache")
+	}
+	var pins []*os.File
+	if workspacePin != nil {
+		pins = append(pins, workspacePin)
+	}
+	return prepare(c, bootstrap, append(pins, rootPin, cachePin))
+}
+
+func prepare(c Config, bootstrap *os.File, pins []*os.File) (*Session, error) {
 	s := &Session{bootstrap: bootstrap}
 	ok := false
 	defer func() {
@@ -103,6 +122,10 @@ func prepare(c Config, bootstrap, pin *os.File) (*Session, error) {
 	}
 	if bootstrap == nil {
 		return nil, fmt.Errorf("missing trusted bootstrap source")
+	}
+	directories := c.directories()
+	if (pins != nil || c.GoRoot != "") && len(pins) != len(directories) {
+		return nil, fmt.Errorf("directory pin count mismatch")
 	}
 	var err error
 	// Unlink the config immediately: no persistent secret-bearing config and no
@@ -127,12 +150,16 @@ func prepare(c Config, bootstrap, pin *os.File) (*Session, error) {
 		}
 		s.sources = append(s.sources, source)
 	}
-	for _, m := range c.Mounts {
+	var identities []os.FileInfo
+	for i, m := range directories {
 		var source *os.File
-		if pin != nil {
+		if pins != nil {
+			if pins[i].Name() != m.Source {
+				return nil, fmt.Errorf("incorrect directory pin for %s", m.Target)
+			}
 			// Check the exact descriptor passed to the Launcher. A path
 			// check followed by another open would allow replacement.
-			source, err = reopenVerifiedDirectory(m.Source, pin)
+			source, err = reopenVerifiedDirectory(m.Source, pins[i])
 		} else {
 			source, err = openSource(m.Source, true)
 		}
@@ -140,6 +167,32 @@ func prepare(c Config, bootstrap, pin *os.File) (*Session, error) {
 			return nil, fmt.Errorf("open approved directory: %w", err)
 		}
 		s.sources = append(s.sources, source)
+		if c.GoRoot != "" {
+			info, err := source.Stat()
+			if err != nil {
+				return nil, err
+			}
+			for _, other := range identities {
+				if os.SameFile(info, other) {
+					return nil, fmt.Errorf("aliased Go profile directories")
+				}
+			}
+			identities = append(identities, info)
+		}
+	}
+	if c.Controlled != (c.ProxyPin != nil) {
+		return nil, fmt.Errorf("missing or unexpected proxy descriptor")
+	}
+	if c.Controlled {
+		info, err := c.ProxyPin.Stat()
+		if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
+			return nil, fmt.Errorf("expected the private gateway socket")
+		}
+		fd, err := unix.FcntlInt(c.ProxyPin.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+		if err != nil {
+			return nil, err
+		}
+		s.sources = append(s.sources, os.NewFile(uintptr(fd), "proxy"))
 	}
 	s.read, s.write, err = os.Pipe()
 	if err != nil {
