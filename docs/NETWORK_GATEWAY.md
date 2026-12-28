@@ -29,6 +29,10 @@ It dials a checked address directly. A redirect needs a new authorized
 request. An allowed endpoint can still receive project data or forward
 traffic. CONNECT is opaque. The client must validate TLS certificates.
 
+The relay and CONNECT tunnel forward a clean end of input with a write
+half-close. The other direction can still deliver a response. Transfer
+errors, timeouts and cancellation close both directions immediately.
+
 Each Workload has 16 connection slots. Failed attempts also consume
 slots. Each accepts one HTTP request or HTTPS CONNECT with a 16 KiB header
 ceiling. Transfers have a 4 MiB limit per direction per connection, a

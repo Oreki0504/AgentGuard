@@ -172,6 +172,71 @@ func TestOneHTTPRequestPerConnectionAndRedirect(t *testing.T) {
 	}
 }
 
+func TestConnectHalfClose(t *testing.T) {
+	for _, scenario := range []string{"reply", "timeout", "shutdown"} {
+		t.Run(scenario, func(t *testing.T) {
+			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			up, err := net.Dial("tcp4", l.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer up.Close()
+			server, err := l.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			server.SetDeadline(time.Now().Add(4 * time.Second))
+			g, events := mockGateway(t, "job")
+			g.dial = func(context.Context, string, string) (net.Conn, error) { return up, nil }
+			e := startEndpoint(t, g, "work")
+			// The client pipelines its payload, then waits for a reply after EOF.
+			c := activate(t, e, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nping")
+			if err := c.(*net.UnixConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			br := bufio.NewReader(c)
+			if resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"}); err != nil || resp.StatusCode != 200 {
+				t.Fatal("CONNECT failed", err)
+			}
+			if data, err := io.ReadAll(server); err != nil || string(data) != "ping" {
+				t.Fatalf("missing request or EOF: %q, %v", data, err)
+			}
+			var reply, outcome string
+			switch scenario {
+			case "reply":
+				reply, outcome = "pong", "completed"
+				if _, err := io.WriteString(server, reply); err != nil {
+					t.Fatal(err)
+				}
+				if err := server.(*net.TCPConn).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			case "timeout":
+				outcome = "transfer_failed"
+				if err := up.SetReadDeadline(time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			case "shutdown":
+				outcome = "canceled"
+				if err := e.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if data, err := io.ReadAll(br); err != nil || string(data) != reply {
+				t.Fatalf("want %q followed by EOF, got %q, %v", reply, data, err)
+			}
+			if ev := nextEvent(t, events); ev.Outcome != outcome || ev.BytesIn != int64(len(reply)) || ev.BytesOut != 4 {
+				t.Fatal("wrong tunnel audit", ev)
+			}
+		})
+	}
+}
+
 func TestConnectTLSOverPrivateSocket(t *testing.T) {
 	g, events := mockGateway(t, "job")
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "test payload") }))

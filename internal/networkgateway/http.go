@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Oreki0504/AgentGuard/internal/audit"
+	"github.com/Oreki0504/AgentGuard/internal/duplex"
 )
 
 const (
@@ -143,19 +144,15 @@ func (c *bounded) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (c *bounded) CloseWrite() error { return duplex.CloseWrite(c.Conn) }
+
 func tunnel(client net.Conn, br *bufio.Reader, up net.Conn) error {
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return err
 	}
 	// Include bytes buffered behind the CONNECT header, such as a TLS hello.
-	done := make(chan error, 2)
-	go func() { _, err := io.Copy(up, br); done <- err }()
-	go func() { _, err := io.Copy(client, up); done <- err }()
-	err := <-done
-	up.Close()
-	client.Close()
-	<-done
-	return err
+	// serve closes both sockets on cancellation, including during the handshake.
+	return duplex.Relay(client, br, up, nil)
 }
 
 func forward(ctx context.Context, req *http.Request, client, up net.Conn) error {

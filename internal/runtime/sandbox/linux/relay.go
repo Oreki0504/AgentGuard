@@ -3,7 +3,6 @@ package linux
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Oreki0504/AgentGuard/internal/duplex"
 	"golang.org/x/sys/unix"
 )
 
@@ -156,22 +156,8 @@ func relayBytes(client, stream net.Conn, stop <-chan struct{}) {
 		stream.Close()
 		return
 	}
-	// Closing only the upstream stream cannot unblock a pair of goroutines
-	// stuck on a guest read and a guest write. Stop both directions directly.
-	done := make(chan struct{}, 2)
-	go func() { io.Copy(stream, client); done <- struct{}{} }()
-	go func() { io.Copy(client, stream); done <- struct{}{} }()
-	remaining := 2
-	select {
-	case <-done:
-		remaining--
-	case <-stop:
-	}
-	client.Close()
-	stream.Close()
-	for range remaining {
-		<-done
-	}
+	// A transfer failure ends just this preassigned relay slot.
+	_ = duplex.Relay(client, client, stream, stop)
 }
 
 func (r *loopbackRelay) close() {
