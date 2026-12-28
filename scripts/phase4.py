@@ -293,7 +293,7 @@ def audit_summary(output, report, observations, *, qualification_id=None):
                           for e in finished]}
 
 
-def invoke(args, stage, files, scripts=None, expected_exit=0):
+def invoke(args, stage, files, scripts=None):
     source = args.output / (stage + "-source")
     output = args.output / stage
     populate(source, files)
@@ -317,6 +317,9 @@ def invoke(args, stage, files, scripts=None, expected_exit=0):
         for s in scripts:
             command.extend(["--script", s])
         rc = run()
+        # Preserve negative test results. Check the exit against the actual
+        # command observation below before treating it as a test failure.
+        expected_exits = (0, 1)
     elif args.live:
         command += ["--goal", GOAL[args.profile], "--max-turns", str(args.max_turns),
                     "--model", args.model, "--auth", args.auth]
@@ -326,18 +329,15 @@ def invoke(args, stage, files, scripts=None, expected_exit=0):
             name = key_name(args.endpoint)
             env[name] = os.environ[name]
         rc = run()
-        if rc == 3:
-            # A partial candidate may still be checked independently.
-            # Keep the unanswered result visible to the caller.
-            expected_exit = 3
+        expected_exits = (0, 3)
     else:
         with scripted(args.profile, output / "manifest.json", files) as endpoint:
             env["AGENTGUARD_API_KEY"] = MARKER
             command += ["--goal", GOAL[args.profile], "--max-turns", "3",
                         "--model", "scripted", "--endpoint", endpoint]
             rc = run()
-        expected_exit = 3
-    require(rc == expected_exit, f"{stage} returned {rc}, expected {expected_exit}")
+        expected_exits = (3,)
+    require(rc in expected_exits, f"{stage} returned {rc}, expected one of {expected_exits}")
     require({str(p.relative_to(source)) for p in source.rglob("*") if not p.is_dir()} == set(files) and
             all(not (source / name).is_symlink() and (source / name).read_bytes() == data
                 for name, data in files.items()), "original changed")
@@ -356,9 +356,12 @@ def invoke(args, stage, files, scripts=None, expected_exit=0):
                 "missing offline Go qualification evidence")
     require(all(MARKER.encode() not in p.read_bytes() for p in output.rglob("*") if p.is_file()), "marker leaked")
     if scripts:
-        require(len(observations) == len(scripts) and all(o["granted_access"] == "read_only" and
-                not o["execution"]["stdout_truncated"] and not o["execution"]["stderr_truncated"]
-                for o in observations), "incomplete independent evidence")
+        require(report["status"] == "completed" and len(observations) == len(scripts) and
+                observations[-1]["outcome"] == ("succeeded" if rc == 0 else "command_failed"),
+                "scripted task exit disagrees with the final observation")
+        require(all(o["granted_access"] == "read_only" and not o["execution"]["stdout_truncated"]
+                    and not o["execution"]["stderr_truncated"] for o in observations),
+                "incomplete independent evidence")
     elif not args.live:
         require(report["status"] == "budget_exceeded" and report["reason"] == "max_turns" and
                 not report["answered"] and report["partial"] and report["last_tool"]["outcome"] == "succeeded" and
@@ -388,12 +391,16 @@ def shell_checks(args, stage, files):
     return [n for n, item in zip(COUNTS, observed) if item["execution"]["stdout"] != f"{(n+11)//12}\n"]
 
 
-def go_checks(args, stage, files, should_pass):
-    item, = invoke(args, stage, files, ["test ! -e /cache/go/probe && " + CHECK["go"]],
-                   expected_exit=0 if should_pass else 1)
-    marker = "--- PASS: TestNewCopiesSpec" if should_pass else "--- FAIL: TestNewCopiesSpec"
-    require(marker in item["execution"]["stdout"] and
-            item["outcome"] == ("succeeded" if should_pass else "command_failed"), "missing test execution")
+def go_checks(args, stage, files):
+    item, = invoke(args, stage, files, ["test ! -e /cache/go/probe && " + CHECK["go"]])
+    passed = item["outcome"] == "succeeded"
+    # A candidate may not even build. A passing suite must run the target
+    # test, and only that test's failure demonstrates the seeded regression.
+    if passed or stage == "seeded":
+        marker = "--- PASS: TestNewCopiesSpec (" if passed else "--- FAIL: TestNewCopiesSpec ("
+        require(any(line.startswith(marker) for line in item["execution"]["stdout"].splitlines()),
+                "missing test execution")
+    return passed
 
 
 def repair_checks(profile, attempts, *, live=False):
@@ -407,47 +414,56 @@ def repair_checks(profile, attempts, *, live=False):
         lines = result["stdout"].splitlines() + result["stderr"].splitlines()
         if profile == "go":
             red = any(line.startswith("--- FAIL: TestNewCopiesSpec (") for line in lines)
-            green = any(line.split()[:2] == ["ok", "github.com/Oreki0504/AgentGuard/internal/workload"]
+            green = any((live and line.startswith("--- PASS: TestNewCopiesSpec (")) or
+                        line.split()[:2] == ["ok", "github.com/Oreki0504/AgentGuard/internal/workload"]
                         for line in lines)
         else:
             red = "items=13 expected=2 got=1" in lines
             green = "ok" in lines
-        if live and profile == "shell":
-            # A single script can run failing and passing commands, and
-            # captured stdout and stderr have no common ordering. Only the
-            # eight independent executions establish a packing verdict.
+        if live:
+            # A script can run multiple tests. Its final exit status does
+            # not describe every command or order stdout relative to stderr.
             if red or green:
                 markers.append({"attempt": i, "failure": red, "success": green})
             continue
         if obs["outcome"] == "command_failed" and red:
             failed = i
         if failed and obs["outcome"] == "succeeded" and green and not red:
-            return {"failing_attempt": failed, "passing_attempt": i}
-    if live and profile == "shell":
-        return {"test_markers": markers}
+            return {"failing_attempt": failed, "passing_attempt": i, "self_test_observed": True}
+    if live:
+        return {"test_markers": markers, "self_test_observed": any(m["success"] for m in markers)}
     raise ValueError("repair lacks observed red and green runs")
 
 
 def acceptance(args):
+    args.evidence["independent_verdict"] = "not_run"
     clean = fixture(args.profile)
     if args.profile == "go":
-        go_checks(args, "baseline", clean, True)
+        require(go_checks(args, "baseline", clean), "pristine Go suite failed")
         original = seed(clean)
-        go_checks(args, "seeded", original, False)
+        require(not go_checks(args, "seeded", original), "seeded Go failure was not reproduced")
     else:
         original = clean
         require(shell_checks(args, "baseline", original) == [1, 11, 13, 25, 143], "wrong initial verdict")
     attempts = invoke(args, "repair", original)
+    if args.live:
+        args.evidence["repair"].update(repair_checks(args.profile, attempts, live=True))
     patch = (args.output / "repair/result/changes.patch").read_bytes()
     after = candidate(args.output / "patched", patch, original, args.profile)
     args.evidence["changed_files"] = sorted(p for p in original if after[p] != original[p])
-    if args.profile == "go":
-        go_checks(args, "independent", after, True)
-        args.evidence["verdict"] = "internal/workload passed the pinned suite, including TestNewCopiesSpec"
-    else:
-        require(not shell_checks(args, "independent", after), "incorrect label results")
-        args.evidence["verdict"] = "3/8 original, 8/8 candidate"
-    args.evidence["repair"].update(repair_checks(args.profile, attempts, live=args.live))
+    args.evidence["independent_verdict"] = "inconclusive"
+    go = args.profile == "go"
+    passed = go_checks(args, "independent", after) if go else not shell_checks(args, "independent", after)
+    args.evidence["independent_verdict"] = "passed" if passed else "failed"
+    require(passed, "candidate failed the Go suite" if go else "incorrect label results")
+    args.evidence["verdict"] = ("internal/workload passed the pinned suite, including TestNewCopiesSpec"
+                                if go else "3/8 original, 8/8 candidate")
+    if not args.live:
+        # The scripted provider has a fixed sequence, independently testable
+        # even if the candidate itself passed. A missing sequence must stay
+        # visible in the evidence if the assertion below fails.
+        args.evidence["repair"]["self_test_observed"] = False
+        args.evidence["repair"].update(repair_checks(args.profile, attempts))
 
 
 def main():
@@ -483,9 +499,13 @@ def main():
                      "host": platform.release(), "go_version": args.go_version, "deadline": args.deadline,
                      "startup_timeout": args.startup_timeout, "shell_timeout": args.shell_timeout,
                      "runtime": subprocess.check_output([args.binary, "version"], text=True).strip()}
-    acceptance(args)
-    path = args.output / "evidence.json"
-    path.write_text(json.dumps(args.evidence, indent=2) + "\n")
+    try:
+        acceptance(args)
+    finally:
+        # Preserve the independent result even if a later assertion fails.
+        with (args.output / "evidence.json").open("x") as evidence:
+            json.dump(args.evidence, evidence, indent=2)
+            evidence.write("\n")
     print(args.evidence["verdict"])
     if args.live and not args.evidence["repair"]["answered"]:
         print("The independent verdict covers a partial candidate. The live task remains unanswered.")

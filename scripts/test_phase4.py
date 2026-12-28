@@ -75,7 +75,7 @@ class Acceptance(unittest.TestCase):
             green = dict(outcome="succeeded", execution=dict(stderr="", stdout=passed))
             unrelated = dict(outcome="succeeded", execution=dict(stderr="", stdout="ok other\nlook\n"))
             with self.subTest(profile=profile):
-                self.assertEqual({"failing_attempt": 1, "passing_attempt": 3},
+                self.assertEqual({"failing_attempt": 1, "passing_attempt": 3, "self_test_observed": True},
                                  phase4.repair_checks(profile, [red, unrelated, green]))
                 for bad in ([green, red], [red, unrelated], [dict(red, outcome="succeeded"), green]):
                     with self.assertRaises(ValueError):
@@ -90,11 +90,11 @@ class Acceptance(unittest.TestCase):
         (folder / "changes.patch").write_bytes(patch("labels.sh", before, after))
         combined = dict(outcome="succeeded",
                         execution=dict(stdout="ok\n", stderr="items=13 expected=2 got=1\n"))
-        self.assertEqual({"test_markers": []}, phase4.repair_checks("shell", [], live=True))
+        self.assertEqual({"test_markers": [], "self_test_observed": False},
+                         phase4.repair_checks("shell", [], live=True))
         with self.assertRaises(ValueError):
             phase4.repair_checks("shell", [combined])
-        with self.assertRaises(ValueError):
-            phase4.repair_checks("go", [combined], live=True)
+        self.assertFalse(phase4.repair_checks("go", [combined], live=True)["self_test_observed"])
         args = SimpleNamespace(output=self.root, profile="shell", live=True, evidence={"repair": {}})
         baseline = [1, 11, 13, 25, 143]
         with mock_patch.object(phase4, "invoke", return_value=[combined]), \
@@ -106,6 +106,8 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(["labels.sh"], args.evidence["changed_files"])
         self.assertEqual([{"attempt": 1, "success": True, "failure": True}],
                          args.evidence["repair"]["test_markers"])
+        self.assertTrue(args.evidence["repair"]["self_test_observed"])
+        self.assertEqual("passed", args.evidence["independent_verdict"])
         self.assertEqual("3/8 original, 8/8 candidate", args.evidence["verdict"])
         args.evidence = {"repair": {}}
         with mock_patch.object(phase4, "invoke", return_value=[combined]), \
@@ -114,6 +116,87 @@ class Acceptance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incorrect label results"):
                 phase4.acceptance(args)
         self.assertNotIn("verdict", args.evidence)
+        self.assertEqual("failed", args.evidence["independent_verdict"])
+
+    def test_live_go_self_tests_are_diagnostic_only(self):
+        red = "--- FAIL: TestNewCopiesSpec (0.00s)\n"
+        green = "ok  \tgithub.com/Oreki0504/AgentGuard/internal/workload\t0.011s\n"
+
+        def observation(stdout="", stderr="", outcome="succeeded"):
+            return dict(outcome=outcome, execution=dict(stdout=stdout, stderr=stderr))
+
+        for attempts, expected in (
+            ([observation(green, red)], [(1, True, True)]),
+            ([observation(red), observation(green)], [(1, True, False), (2, False, True)]),
+            ([observation("--- PASS: TestNewCopiesSpec (0.00s)", outcome="command_failed")], [(1, False, True)]),
+            ([observation(red, outcome="command_failed")], [(1, True, False)]),
+            ([dict(outcome="not_started"), observation("ok  other/package")], []),
+            ([], []),
+        ):
+            with self.subTest(expected=expected):
+                stats = phase4.repair_checks("go", attempts, live=True)
+                self.assertEqual(stats["self_test_observed"], any(s for _, _, s in expected))
+                self.assertEqual(stats["test_markers"],
+                                 [dict(attempt=i, failure=f, success=s) for i, f, s in expected])
+
+    def test_live_go_evidence_survives_missing_self_tests_and_failed_verification(self):
+        pristine = phase4.fixture("go")
+        seeded = phase4.seed(pristine)
+        for success in (True, False):
+            output = self.root / str(success)
+            self.root.mkdir(exist_ok=True)
+
+            def invoke(args, stage, files, scripts=None):
+                if stage == "repair":
+                    folder = output / "repair/result"
+                    folder.mkdir(parents=True)
+                    path = phase4.SPEC
+                    (folder / "changes.patch").write_bytes(patch(path, seeded[path], pristine[path]))
+                    args.evidence["repair"] = {"answered": True}
+                    return []
+                if stage == "independent":
+                    self.assertEqual(files, pristine)
+                passed = stage == "baseline" or stage == "independent" and success
+                marker = "PASS" if passed else "FAIL"
+                return [dict(outcome="succeeded" if passed else "command_failed",
+                             execution=dict(stdout=f"--- {marker}: TestNewCopiesSpec (0.00s)"))]
+
+            flags = ["phase4.py", "--output", str(output), "--binary", "/bin/echo", "--profile", "go",
+                     "--go-root", "/unused", "--go-version", "go1.25.0", "--live", "--auth", "chatgpt",
+                     "--model", "example"]
+            with self.subTest(success=success), mock_patch.object(sys, "argv", flags), \
+                    mock_patch.object(phase4, "invoke", invoke), mock_patch("builtins.print"):
+                if success:
+                    phase4.main()
+                else:
+                    with self.assertRaises(ValueError):
+                        phase4.main()
+                evidence = json.loads((output / "evidence.json").read_text())
+                self.assertEqual("passed" if success else "failed", evidence["independent_verdict"])
+                self.assertTrue(evidence["repair"]["answered"])
+                self.assertFalse(evidence["repair"]["self_test_observed"])
+                self.assertEqual([], evidence["repair"]["test_markers"])
+
+    def test_scripted_order_failure_preserves_completed_independent_verdict(self):
+        def repair(args, stage, files):
+            self.assertEqual("repair", stage)
+            folder = args.output / "repair/result"
+            folder.mkdir(parents=True)
+            old = files["labels.sh"]
+            new = old.replace(b"items / capacity", b"(items + capacity - 1) / capacity")
+            (folder / "changes.patch").write_bytes(patch("labels.sh", old, new))
+            args.evidence[stage] = {"answered": False, "partial": True}
+            return []
+
+        flags = ["phase4.py", "--output", str(self.root), "--binary", "/bin/echo"]
+        with mock_patch.object(sys, "argv", flags), mock_patch.object(phase4, "invoke", repair), \
+                mock_patch.object(phase4, "shell_checks", side_effect=[[1, 11, 13, 25, 143], []]):
+            with self.assertRaisesRegex(ValueError, "repair lacks observed"):
+                phase4.main()
+        evidence = json.loads((self.root / "evidence.json").read_text())
+        self.assertEqual("passed", evidence["independent_verdict"])
+        self.assertFalse(evidence["repair"]["answered"])
+        self.assertFalse(evidence["repair"]["self_test_observed"])
 
     def test_independent_verdict_never_converts_partial_live_task_to_answer(self):
         def verified_partial(args):

@@ -349,13 +349,22 @@ the disposable fixture. `TestNewCopiesSpec` must fail on the seeded version.
 The candidate must pass the pristine suite with `go test -count=1` and a
 fresh cache. The verdict covers only this package and revision.
 
-The harness writes a separate `evidence.json`
-with changed paths, counts, limits, meter and timings. Scripted and Go
-trials record the one-based shell attempts that showed a failed test and
-a successful rerun. Live packing trials record any test output markers
-by attempt. One script can emit both markers, and stdout and stderr do
-not establish their relative order. The eight independent checks decide
-the packing verdict. The original private task report remains unchanged.
+The harness writes a separate `evidence.json` with changed paths, counts,
+limits, meter and timings. Read three fields separately.
+
+| Field | Meaning |
+| --- | --- |
+| `repair.answered` | The agent returned a final answer. |
+| `repair.self_test_observed` | A matching success marker appeared in the agent's tool output. |
+| `independent_verdict` | The fresh read-only check `passed` or `failed`. It is `not_run` before verification and `inconclusive` if verification could not finish. |
+
+Live trials record `repair.test_markers` by one-based attempt. A single
+script may print both failure and success markers. Its exit status and the
+two captured streams cannot establish the order of all commands. Missing
+markers leave the independent verdict intact. Scripted trials also require
+the fixed failing and passing attempts in order. The harness preserves
+the independent result if this separate assertion fails. It leaves the
+original private task report unchanged.
 
 Live trials require explicit consent to use the selected provider and
 account. Add `--live --auth api-key --model "$MODEL"` or
