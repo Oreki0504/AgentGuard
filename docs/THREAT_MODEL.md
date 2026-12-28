@@ -23,7 +23,8 @@ The current analysis focuses on:
 - policy enforcement;
 - security-relevant auditability.
 
-Model Gateway-specific threats will be expanded when that component is implemented.
+The [native task boundary](#native-task-boundary) also covers provider credentials,
+prompt injection, model dispatch and publication of untrusted patches.
 
 ---
 
@@ -546,7 +547,7 @@ AgentGuard should document these limitations rather than imply perfect isolation
 
 ### Linux sandbox implementation boundary
 
-The integrated backend implements per-Workload user/mount/PID namespaces,
+The integrated backend implements per-Workload user, mount, PID and network namespaces,
 private tmpfs roots, explicit source descriptors, guest-only proc, and trusted
 PID 1 supervision. Read-only bind mounts are paired with removal of guest
 capabilities and UID 0 exec capability restoration; plain read-only remounts
@@ -554,12 +555,7 @@ alone are insufficient. Source traversal rejects symlinks and overlapping guest
 targets, and directory binds are non-recursive to avoid exposing nested host
 mounts. Runtime-owned cleanup retains resources when safety cannot be confirmed.
 
-Phase 2B host integration tests passed on the development Linux environment,
-including filesystem isolation, read-only and writable bind mounts, process
-isolation, privilege reduction, and lifecycle cleanup.
-
-These tests provide evidence for the implemented controls but
-do not establish a production-grade security boundary.
+These controls do not establish a production-grade security boundary.
 
 The installed Launcher and C Bootstrap, their root-owned ancestor directories,
 explicit operator source mappings and confined AppArmor profile are trusted. The host operator
@@ -572,31 +568,33 @@ outside the Runtime's resource ownership model.
 For [Tool Gateway tasks](TOOL_GATEWAY.md), the trusted host controls storage
 and attachment selection. It must protect the parent paths and keep approved tools,
 configuration and secrets outside writable projects, including aliases and
-hard links. Gateway runs exclude legacy directory mappings. The only possible
-host directory mount is the bound workspace. A read-only task view can see
+hard links. Gateway runs exclude legacy directory mappings. The Shell profile can mount the bound workspace.
+The native Go profile adds the approved read-only toolchain and a separate
+private build cache. A read-only task view can see
 changes made by other authorized writers. A writable attachment edits the
 selected project in place. A task ID cannot be reused after closure on the
 same Gateway. Retained managed files remain untrusted input for the owner.
 
-Phase 2C adds a fixed Bootstrap Cx transition, exact enforce/no-stacking checks,
+The [Bootstrap](BOOTSTRAP.md) requires a fixed Cx transition, exact enforce/no-stacking checks,
 five zero capability sets at the Guest boundary, readonly executable mounts,
 descriptor checks, `no_new_privs` and an amd64 default-deny seccomp allowlist.
 Go PID1 reports readiness only after verifying the expected Guest exec event
 and successfully resuming it. The allowlist supports the tested shell/Go
 workloads; it does not establish compatibility for arbitrary executables.
 
-The host network namespace is still shared. The current syscall policy denies
-socket creation, and standard-stream checks reject inherited socket descriptors;
-network namespaces and destination-aware egress controls remain unimplemented.
-These controls do not establish a production boundary for arbitrary malicious
-code.
+Disabled Workloads have an isolated network namespace and cannot create
+sockets. Controlled mode enables IPv4 TCP for the namespace-local relay.
+Guest access to Unix sockets and inherited relay descriptors stays blocked.
+The host authorizes each outbound destination on a dedicated Workload
+endpoint. See [controlled egress](#controlled-egress) for residual risk.
 
 Workload lifetime is bounded. Every run has a mandatory timeout measured from
 Workload creation; background processes left by the guest are drained only
 until that deadline, then stopped with SIGTERM and `cgroup.kill`. If the Runtime process
 is killed, the parent-death chain (launcher, then namespace PID1) kills the
-workload; only empty cgroup and rootfs directories remain until a persistent
-registry or external supervisor exists.
+workload. An abrupt host crash can leave cgroup or rootfs directories,
+volume images, socket paths, uncommitted results and incomplete audit logs.
+Crash recovery and a persistent ownership registry are outside this release.
 
 Only the Runtime event loop decides lifecycle transitions. Loss of the
 supervision channel stops the workload promptly, and a deadline or cancellation
@@ -619,7 +617,7 @@ cleanup. Running out of space can prevent binding or leave partial output.
 
 ### Task-scoped shell risks
 
-The [3D shell mode](ROADMAP.md#phase-3d--task-scoped-shell-execution)
+The [task-scoped shell](TOOL_GATEWAY.md#task-scoped-shell)
 lets an Agent choose arbitrary scripts within a managed task. Assume scripts,
 project files and command output can be hostile. A script can read all
 exposed data, return it through stdout or destroy writable files. A fresh
@@ -629,7 +627,7 @@ Workload can still run code left in the workspace by a previous call.
   and its model provider may see. Exclude credentials, host control sockets
   and links to unrelated files. Keep trusted tools and checks outside the
   writable tree. Treat results as untrusted and never apply them automatically.
-- Enforce [3E resource limits](ROADMAP.md#phase-3e--task-budgets-and-offline-development-tools),
+- Enforce [shell task limits](TOOL_GATEWAY.md#shell-task-limits),
   bounded output, serialized execution through cleanup and a storage quota.
   The host must dedicate a bounded filesystem to the task and trust its
   implementation. Checking the pinned filesystem's reported blocks and
@@ -650,17 +648,78 @@ Workload can still run code left in the workspace by a previous call.
   may load the Agent's changes. Run it in a fresh restricted sandbox with
   a clean project copy and read-only checks. Never run the returned project
   directly on the host.
-- Test the Pi integration for direct host tools and local fallback on
+- Test host integrations for direct host tools and local fallback on
   errors. The host integration remains trusted. Guest socket restrictions
   cannot control data sent by the host to a model provider. Treat retained
   conversation history, provider buffers and credentials as host resources
   outside the Workload's memory limit.
 
-The [script fixture](PHASE_3.md#host-verification) exercises a trusted
-local Pi integration and a disposable filesystem. The socket probe uses
-the same restricted profile in the [3C suite](PHASE_3C.md). It covers
-one IPv4 stream socket operation. Neither test establishes provider
-confidentiality or comprehensive network isolation.
+A socket probe covers only the operation it attempts. Check the
+[Network Gateway](NETWORK_GATEWAY.md#testing-the-gateway) separately from
+the [Model Gateway](MODEL_GATEWAY.md#model-access). Disabling Workload
+networking still allows the host to send selected data to a provider.
+
+---
+
+### Native task boundary
+
+The operator chooses a stable project tree, relative inputs, profile,
+network policy, provider, account, model and limits. The local runner,
+trusted host utilities, FUSE implementation and credential directory must
+be protected from other host writers. Processes sharing the operator's
+UID may have access to the same data. Use a dedicated account on shared
+hosts. Budget space for snapshots, logs, results and concurrent tasks
+in addition to the guest quotas.
+
+Repository text, tool observations and model proposals can be malicious.
+A prompt can persuade a model to print selected data, spoil the patch
+or spend all available turns. Only complete, valid provider responses
+can propose a command. The Tool Gateway applies the same binding to
+every proposal. The host refuses automatic fallback, retries and route
+changes. A valid tool call can still damage the private workspace or
+exhaust resources within its grant. The meter cannot ensure a spending
+ceiling.
+
+Tool output may reach the provider even with all Workloads offline.
+Filename exclusions cannot recognize arbitrary secrets. Review inputs
+before authorizing a provider. The official API key, a custom endpoint's
+key and the ChatGPT plan grant use separate credential sources. Sign-in
+relies on the browser, trusted TLS roots, the authorization server and
+a state-bound loopback callback. Credentials are stored in private local
+files without a separate encryption key. If remote revocation fails,
+check the account at the provider.
+
+Go enables arbitrary native code execution from a Workload-private
+`/build`. The writable cache can influence later builds in the same task.
+Protect the entire approved release throughout the task. Directory pins
+preserve identity while in-place changes by a trusted writer remain
+possible. A cold build qualifies compatibility. The operator still has
+to verify the release's provenance.
+
+Keep manifests, observations, reports and patches private. Audit contains
+operational metadata including IDs and approved destinations. Review it
+before publishing. Independently verify changes in a new offline task
+with pristine tests, read-only sources and a fresh cache. A passing suite
+only covers that fixture. Never execute returned code on the host.
+
+### Controlled egress
+
+Opting in grants a channel for data disclosure. An allowlisted endpoint
+can host many services, forward requests or receive secrets. CONNECT
+carries an opaque byte stream. The gateway checks the immediate destination.
+It cannot verify the TLS name, content, path or downstream routing. Clients
+still need to validate certificates. DNS, host routing, interface settings
+and the host resolver are trusted. Avoid destinations with unsafe routing,
+shared infrastructure or proxy services.
+
+The guest has only loopback, a finite set of relay connections and no
+external route. The host filters the full address set and pins each dial.
+Unknown names are denied before DNS. Direct IP literals, ambiguous names,
+private or mixed answers and addresses assigned to host interfaces are
+rejected. Each HTTP request consumes a fresh connection. The gateway never
+follows redirects. A client following a redirect must request a new
+connection subject to policy. Per-Workload limits bound attempts, bytes
+and waiting time. Cross-task rate limits remain an operator responsibility.
 
 ---
 

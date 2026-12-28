@@ -8,11 +8,7 @@
 >
 > This file defines **what to build, in what order, and how to know each phase is complete**.
 
-**Next milestone — [Phase 4, Model Gateway MVP](#phase-4--model-gateway-mvp).**
-The restricted intent (3A) and static Tool Gateway (3B) passed host tests
-on 2026-12-18. [Task workspaces and per-request access (3C)](PHASE_3C.md)
-and [autonomous shell execution on the offline fixture (3D–3G)](PHASE_3.md#host-verification)
-passed on 2026-12-19.
+**Current milestone — [Phase 4, native coding agent](#phase-4--native-coding-agent-mvp).**
 Each Gateway uses local decisions until all three MVPs pass acceptance.
 
 ---
@@ -171,8 +167,6 @@ Implementation and acceptance tests:
 Host integration verification:
 [`scripts/test-integration.sh`](../scripts/test-integration.sh).
 
-Phase 2B acceptance has passed on the tested Linux development environment.
-
 #### Scope
 
 Introduce process-visibility and filesystem boundaries.
@@ -208,12 +202,8 @@ Initial capabilities:
 
 ### Phase 2C — Privilege Reduction + Syscall Hardening
 
-The fixed Bootstrap/Launcher policy is implemented. Selected shell/Go,
-descendant, startup-failure and lifecycle checks passed on the development
-Linux host. See [the Bootstrap design](BOOTSTRAP.md) and
-[`sandbox_integration_test.go`](../internal/runtime/sandbox_integration_test.go).
-Phase 3A verified the mapping from WorkloadSpec to the installed Launcher
-and Bootstrap on the [tested Linux host](TOOL_GATEWAY.md#evidence-and-limits).
+See the [Bootstrap design](BOOTSTRAP.md) and the
+[Linux sandbox integration tests](../internal/runtime/sandbox_integration_test.go).
 
 #### Scope
 
@@ -241,13 +231,9 @@ Initial capabilities:
 - [x] `no_new_privs` is applied where required.
 - [x] A first seccomp profile is implemented.
 - [x] At least one intentionally forbidden syscall is verified to fail.
-- [x] Runtime maps the platform-neutral `restricted` intent to the trusted Linux sandbox. `TestSandboxRestrictedIntentIntegration` verified the Guest's protections.
+- [x] Runtime maps the platform-neutral `restricted` intent to the trusted Linux sandbox.
 - [x] Failure to establish required protection prevents Workload startup.
 - [x] AgentGuard never silently falls back to unrestricted host execution.
-
-### Phase 2 acceptance
-
-The development host has passing evidence for Phases 2A, 2B and 2C.
 
 ---
 
@@ -272,36 +258,22 @@ execution without a sandbox before admission or allocation. Empty intent
 preserves the trusted configuration for legacy callers. Only the operator
 CLI exposes `--unsafe-direct`.
 
-[`TestSandboxRestrictedIntentIntegration`](../internal/runtime/sandbox_integration_test.go)
-observed five empty capability sets, `NoNewPrivs=1`, `Seccomp=2` and an
-enforced AppArmor workload profile. The test verified that the Workload's
-rootfs and cgroup disappeared after exit.
-
 ### Phase 3B — Static authorization and execution
 
 The [Tool Gateway](TOOL_GATEWAY.md) binds a verified caller and task to an
 exact command, arguments, working directory and environment. It validates
 the entire policy against the configured Runtime before accepting requests.
 Only `ALLOW` reaches execution. Unmatched requests receive `DENY`.
-The 3B profile used fixed operator-owned mounts.
-
-[`TestGatewaySandboxIntegration`](../internal/toolgateway/integration_test.go)
-verified that an excessive memory limit prevented Gateway construction,
-a denied command created no Workload and two allowed commands completed
-with distinct Workload IDs and correlated cleanup events.
 
 ### Phase 3C — Task workspaces and per-request access
 
-[Accepted on the development host on 2026-12-19](PHASE_3C.md#host-verification).
 The Gateway retains task files across fresh sandbox runs. A verified owner
 can retrieve managed output after closing the task. Existing projects default
 to a read-only binding. Each request receives `none`, `read_only` or
 `read_write` within the operator, exact rule and task binding limits.
 
-[`TestGatewayWorkspaceIntegration`](../internal/toolgateway/workspace_integration_test.go)
-and [`TestSandboxWorkspaceIntegration`](../internal/runtime/sandbox_integration_test.go)
-verified continuity, isolation, concurrent modes, cancellation, cleanup,
-directory identity, socket restrictions and redacted audit correlation.
+See [per-request access](TOOL_GATEWAY.md#per-request-access) and
+[workspace integration checks](TOOL_GATEWAY.md#testing-the-gateway).
 
 ### Phase 3D — Task-scoped shell execution
 
@@ -325,8 +297,6 @@ output without pre-registering either script. Start with the installed
   oversized scripts and stale bindings. Each denial creates zero Workloads.
   Keep the 3B and 3C regression suites passing.
 
-The [reference session](PHASE_3.md) uses a controlled, offline project.
-
 ### Phase 3E — Task budgets and offline development tools
 
 #### 3E.1 — Resource limits and optional task budgets
@@ -342,7 +312,7 @@ count separately from resource use.
 | Task workspace | Enforce a disk quota from staging through retention. Keep temporary storage bounded per Workload. |
 | Task execution | Support cancellation. Admit one Workload at a time, holding the slot through cleanup. Count all attempts, including denials and retries. |
 | Optional task budgets | By default, neither total duration nor call count is capped. The host can set a deadline, a cap on admitted calls or both. |
-| Model use | The host manages spending. Phase 4 adds token limits at the Model Gateway. |
+| Model use | The host manages spending. Phase 4 counts dispatches and reports known token usage. |
 
 - [x] Verify the `10m` default and the `1h` default ceiling. Accept `24h` only
   when the host sets that ceiling. Reject higher host settings and deny
@@ -354,7 +324,7 @@ count separately from resource use.
   work and blocks later calls. Retries cannot reset either limit.
 - [x] Exercise output truncation, storage exhaustion and failed cleanup.
   Stop admission if a required protection or configured limit cannot be
-  enforced. See the [shell task limits](TOOL_GATEWAY.md#shell-task-limits-in-3e).
+  enforced. See the [shell task limits](TOOL_GATEWAY.md#shell-task-limits).
 
 #### 3E.2 — Offline development environment
 
@@ -396,8 +366,6 @@ See the [Linux tool and build constraints](ARCHITECTURE.md#offline-development-a
 
 ### Phase 3G — Autonomous task acceptance
 
-[Accepted on the Linux development host](PHASE_3.md#host-verification) on 2026-12-19.
-
 - [x] Give a real Agent a failing project and a goal. Supply no command
   sequence. Observe it diagnose, edit and retest without intervention.
 - [x] Rebuild the candidate from a clean copy of the original revision and
@@ -413,8 +381,6 @@ See the [Linux tool and build constraints](ARCHITECTURE.md#offline-development-a
 - [x] Record the fixture revision, tool set, model, task limits, calls,
   denials, elapsed time, outcome and cleanup evidence. Keep raw scripts,
   secrets and tool output out of audit logs. Report failed runs as well.
-- [x] Repeat the goal-only trial through independent verification on the
-  updated filesystem after the interrupted session.
 
 ### Acceptance Criteria
 
@@ -470,91 +436,44 @@ from MVP acceptance.
 
 ---
 
-## Phase 4 — Model Gateway MVP
+## Phase 4 — Native coding agent MVP
 
-### Goal
+The Linux amd64 target is a self-contained Go agent. A user chooses files,
+credentials and a goal. The agent inspects a private copy, runs the tests,
+edits the copy and returns a proposed patch. The original checkout stays
+untouched. Each admitted shell invocation gets a new Workload.
 
-Mediate Agent access to LLM providers through AgentGuard policy and auditing.
+See the [operator guide](NATIVE_AGENT.md) for setup and
+[repair verification](NATIVE_AGENT.md#reproduce-the-repairs).
 
-### Scope
+| Step | Acceptance gate |
+| --- | --- |
+| 4A · Offline Go | Qualify a pinned toolchain with a cold offline compile, link and test. Import only selected sources, enforce quotas, preserve edits and isolate build state. |
+| 4B · [Model Gateway](MODEL_GATEWAY.md) | Bind one Responses route and model. Prove denied requests have no upstream effect and only complete, validated turns reach the loop. |
+| 4C · [Authentication](MODEL_GATEWAY.md#model-access) | Test API keys and Sign in with ChatGPT separately. Verify grant, restart, refresh and logout with an authorized test account. |
+| 4D · Native loop | Prove one admission per script, last-turn handling, a refreshed meter, bounded history, cancellation and safe publication. |
+| 4E · [Network Gateway](NETWORK_GATEWAY.md) | Isolate every network namespace. Verify the per-Workload proxy, destination checks, identity, transfer limits and cleanup with networking explicitly enabled. |
+| 4F · Repairs | Separate deterministic and live trials. Reproduce the baseline failures, then verify the Shell and Go repairs against pristine tests in fresh offline tasks. |
+| 4G · v0.1.0 | Publish reproducible instructions for the tested revision. Keep acceptance records outside Git. Tag only after all required checks pass. |
 
-Initial capabilities may include:
+A task has a finite deadline and a positive model turn limit in agent mode.
+A separate shell admission cap is optional. Reported token totals and context
+estimates guide the agent. Hard token and spending limits, exact billing and
+a shared Policy Engine remain future work.
 
-- provider allowlists;
-- model allowlists;
-- provider-owned credentials;
-- request limits;
-- token limits;
-- basic secret detection;
-- usage auditing;
-- optional provider routing.
-
-### Deliverables
-
-- Model Gateway;
-- model request/response abstraction;
-- provider adapter interface;
-- policy integration;
-- credential isolation;
-- audit events;
-- tests.
-
-### Acceptance Criteria
-
-- [ ] Agent code does not need direct access to provider credentials.
-- [ ] Unauthorized models/providers are denied.
-- [ ] Allowed models/providers can be accessed through the Gateway.
-- [ ] Request limits are enforced.
-- [ ] Sensitive provider credentials are not exposed to Workloads.
-- [ ] Model requests produce structured, correlated audit events.
-- [ ] Policy failure defaults to deny.
+The first Go target is one module using the standard library. Dependency
+downloads, CGO, other languages, provider routing, automatic retries, persistent
+conversations, context compaction, multiple agents, MCP and benchmarks remain
+outside this release.
 
 ---
 
-## Phase 5 — Network Gateway MVP
+## Phase 5 — Reserved
 
-### Goal
-
-Provide controlled outbound network access for AgentGuard-managed Workloads.
-
-### Scope
-
-Introduce network policy enforcement with a deny-by-default model.
-
-Initial capabilities:
-
-- controlled egress;
-- destination allow / deny policy;
-- private-network blocking;
-- loopback restrictions;
-- link-local blocking;
-- cloud metadata protection;
-- Workload identity propagation;
-- network auditing.
-
-The exact mechanism may use a proxy, network namespaces, or a combination determined during implementation.
-
-### Deliverables
-
-- Network Gateway;
-- network policy request/decision model;
-- controlled Workload egress path;
-- Network Gateway audit events;
-- network adversarial tests.
-
-### Acceptance Criteria
-
-- [ ] A Workload with networking disabled has no outbound network access.
-- [ ] A Workload with controlled networking cannot bypass the Network Gateway.
-- [ ] Explicitly allowed destinations are reachable.
-- [ ] Non-allowed destinations are denied.
-- [ ] Private-network access is denied by default.
-- [ ] Loopback and link-local access are denied by default unless explicitly allowed.
-- [ ] Cloud metadata endpoints are denied by default.
-- [ ] Network decisions are attributable to a Workload identity.
-- [ ] Network enforcement failure never results in unrestricted egress.
-- [ ] Network bypass tests are included.
-- [ ] Network allow / deny events are correlated with the originating Workload.
+Phase 4E now covers the original Network Gateway milestone. Each gateway
+uses a local static policy until the common decision model is ready.
+General TCP or UDP forwarding, SOCKS, QUIC, TLS interception and payload
+inspection are outside the controlled HTTP proxy's scope.
 
 ---
 

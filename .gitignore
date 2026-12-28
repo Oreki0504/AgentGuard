@@ -19,3 +19,4 @@ Thumbs.db
 
 # Local test plans, execution records and acceptance evidence
 /test-records/
+/docs/PHASE_*_ACCEPTANCE.md
