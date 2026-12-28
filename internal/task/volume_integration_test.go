@@ -1,10 +1,12 @@
 package task
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/Oreki0504/AgentGuard/internal/project"
@@ -21,6 +23,29 @@ func TestPrivateVolumes(t *testing.T) {
 		if err == nil || v != nil || errors.Is(err, errCleanup) {
 			t.Fatalf("failed setup with a clean teardown returned %v, %v", v, err)
 		}
+	})
+	t.Run("stalled_exit", func(t *testing.T) {
+		v, err := openVolume(t.Context(), bin, 8<<20, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(v.path, "project"), []byte("private source"), 0600); err != nil {
+			t.Fatal(errors.Join(err, v.Close()))
+		}
+		// Hold the real foreground server past successful unmount. Killing
+		// and reaping it must allow disposal without making the task succeed.
+		if err := v.process.Signal(syscall.SIGSTOP); err != nil {
+			t.Fatal(errors.Join(err, v.Close()))
+		}
+		if err := v.Close(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Error("missing cleanup timeout", err)
+		}
+		select {
+		case <-v.done:
+		default:
+			t.Error("volume cleanup returned before Wait")
+		}
+		absent(t, v.dir)
 	})
 	for _, limits := range []struct {
 		name          string

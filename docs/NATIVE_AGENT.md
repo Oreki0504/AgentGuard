@@ -300,6 +300,23 @@ Timeout, cancellation, isolation, audit or cleanup failure withholds the
 candidate. An uncatchable crash can leave temporary state for an operator
 to inspect. The host does not resume a task or automatically apply changes.
 
+### Recover a retained private volume
+
+The host allows five seconds for unmount and process exit. After a forced
+stop it allows two more seconds to confirm exit and remove the empty
+mountpoint. It unlinks `volume.ext2` only after those checks. A timeout
+still prevents patch publication even when the files are removed.
+
+When cleanup cannot finish, the CLI identifies the private directory
+under `/tmp/agentguard-volume-<number>`. The host attempts to write an
+owner-only `recovery.json` there with the failed step, mountpoint, image
+path and, if available, the FUSE PID. The image may contain project files.
+Verify the process identity and exit independently, since PIDs can be
+reused. Check the mount in the host's mount namespace. Once the server
+has exited and the volume is unmounted, remove the empty mountpoint,
+image and record, then the empty directory. Never recursively delete a
+possibly mounted directory.
+
 ## Offline integration tests
 
 With the [host prepared](#prepare-the-host), run the scripted Shell tests

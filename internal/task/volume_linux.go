@@ -154,37 +154,91 @@ func checkRewrite(dir string) error {
 }
 
 func (v *volume) Close() error {
+	return v.close(5*time.Second, 2*time.Second)
+}
+
+func (v *volume) close(timeout, grace time.Duration) error {
 	if v == nil {
 		return nil
 	}
 	var err error
-	if v.process != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if v.mounted {
-			err = utility(ctx, "/usr/bin/fusermount3", "-u", v.path).Run()
+	if v.mounted {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		err = utility(ctx, "/usr/bin/fusermount3", "-u", v.path).Run()
+		if err == nil {
+			select {
+			case <-v.done:
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		} else if ctx.Err() != nil {
+			err = errors.Join(err, ctx.Err())
 		}
-		if err != nil || !v.mounted {
-			_ = v.process.Kill()
+		cancel()
+	}
+
+	// Wait and auto_unmount can both lag SIGKILL. Give them a fresh,
+	// bounded interval even when the original cleanup deadline expired.
+	settle, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	if v.process != nil && (err != nil || !v.mounted) {
+		if e := v.process.Kill(); e != nil && !errors.Is(e, os.ErrProcessDone) {
+			err = errors.Join(err, e)
 		}
 		select {
 		case <-v.done:
-			// A start failure can require killing an unmounted process.
-			// Its exit describes setup. Only a mounted volume owes a
-			// successful exit after unmount.
-			if v.mounted {
-				err = errors.Join(err, v.exit)
-			}
-		case <-ctx.Done():
-			_ = v.process.Kill()
-			return errors.New("volume process cleanup unconfirmed")
+		case <-settle.Done():
+			return v.retained("process_exit", errors.Join(err, settle.Err()))
 		}
 	}
-	// Never recursively delete a mountpoint, even if setup failed.
-	for _, path := range []string{v.path, v.image, v.dir} {
-		if e := os.Remove(path); e != nil && !errors.Is(e, os.ErrNotExist) {
-			return errors.Join(err, e)
+	// Failed setup may have required killing an unmounted child. A mounted
+	// volume always owes a clean exit, even if we can now remove its image.
+	if v.mounted {
+		err = errors.Join(err, v.exit)
+	}
+	// rmdir only succeeds for an empty, unmounted directory. Never follow
+	// a replacement link, recurse into a mount, or unlink the image first.
+	for {
+		e := syscall.Rmdir(v.path)
+		if e == nil || e == syscall.ENOENT && v.process == nil {
+			break
 		}
+		if e != syscall.EBUSY && e != syscall.ENOTCONN {
+			return v.retained("mountpoint", errors.Join(err, e))
+		}
+		select {
+		case <-settle.Done():
+			return v.retained("mountpoint", errors.Join(err, e, settle.Err()))
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if e := syscall.Unlink(v.image); e != nil && e != syscall.ENOENT {
+		return v.retained("image", errors.Join(err, e))
+	}
+	if e := syscall.Rmdir(v.dir); e != nil {
+		return v.retained("directory", errors.Join(err, e))
 	}
 	return err
+}
+
+// Keep operational details beside the retained volume, outside the model
+// conversation and audit stream. Report its location even if the disk is full.
+func (v *volume) retained(step string, cause error) error {
+	record := struct {
+		Step       string `json:"failed_step"`
+		Mountpoint string `json:"mountpoint"`
+		Image      string `json:"image"`
+		PID        int    `json:"fuse_pid,omitempty"`
+	}{Step: step, Mountpoint: v.path, Image: v.image}
+	if v.process != nil {
+		record.PID = v.process.Pid
+	}
+	dir, err := os.Open(v.dir)
+	if err == nil {
+		err = errors.Join(writeJSON(dir, "recovery.json", record), dir.Close())
+	}
+	if err != nil {
+		cause = errors.Join(cause, fmt.Errorf("write recovery record: %w", err))
+	}
+	return fmt.Errorf("private volume retained at %q during %s: %w", v.dir, step, cause)
 }
