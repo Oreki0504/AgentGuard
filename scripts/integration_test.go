@@ -13,6 +13,10 @@ func TestIntegrationChecksArtifactsBeforeCgroupSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	delegate, err := os.ReadFile("with-delegation.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, mode := range []string{"stale-launcher", "stale-bootstrap", "matching"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
@@ -28,6 +32,7 @@ func TestIntegrationChecksArtifactsBeforeCgroupSetup(t *testing.T) {
 				return path
 			}
 			entry := write("scripts/test-integration.sh", string(script), 0600)
+			write("scripts/with-delegation.sh", string(delegate), 0600)
 			write("bin/agentguard-launcher", "launcher", 0600)
 			write("bin/agentguard-bootstrap", "bootstrap", 0600)
 			launcher := write("installed-launcher", "launcher", 0600)
