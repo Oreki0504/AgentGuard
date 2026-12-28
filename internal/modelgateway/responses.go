@@ -168,6 +168,11 @@ func parseArguments(raw string) (*Call, error) {
 	if !uniqueJSON(data) || json.Unmarshal(data, &fields) != nil {
 		return nil, errArguments
 	}
+	// RawMessage preserves an explicit null. An absent key cannot opt in
+	// to the host defaults declared by the strict shell tool.
+	if fields["script"] == nil || fields["workspace_access"] == nil || fields["timeout_s"] == nil {
+		return nil, errArguments
+	}
 	call := new(Call)
 	for name, v := range fields {
 		switch name {

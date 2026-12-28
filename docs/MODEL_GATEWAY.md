@@ -101,6 +101,10 @@ buffers streamed arguments until `response.completed`. Conflicting IDs,
 multiple tool proposals, malformed input or a broken stream terminate the
 task without executing a partial response. No automatic model retry is made.
 
+Every shell proposal must include `script`, `workspace_access` and `timeout_s`.
+An explicit `null` for access or timeout selects the host default. Omitting
+either field rejects the proposal before the Tool Gateway can run it.
+
 API key routes require `text/event-stream`. On the pinned ChatGPT route,
 the host also accepts a missing media type or a generic `text/plain`,
 `application/octet-stream` or `application/json` label if the **body**

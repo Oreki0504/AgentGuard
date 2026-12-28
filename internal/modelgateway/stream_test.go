@@ -92,7 +92,7 @@ func TestStreamBoundaries(t *testing.T) {
 	}
 	cfg.MaxResponseBytes, cfg.MaxEventBytes, cfg.MaxArgumentBytes = 1<<20, 32<<10, 8192
 	for _, s := range []string{
-		fragments(), fragments() + answerFrame, fragments() + callFrame(`{"script":"different"}`),
+		fragments(), fragments() + answerFrame, fragments() + callFrame(strings.Replace(testArgs, "echo hi", "different", 1)),
 		fragments() + strings.Replace(f, "c1", "c2", 1), fragments() + strings.Replace(f, `"fn"`, `"fn2"`, 1),
 		strings.Replace(fragments(), `"output_index":0`, `"output_index":1`, 1) + f,
 		strings.Replace(f, `"completed"`, `"incomplete"`, 1), strings.Replace(f, `"shell"`, `"edit"`, 1),
@@ -105,21 +105,49 @@ func TestStreamBoundaries(t *testing.T) {
 			t.Fatalf("accepted %q", s)
 		}
 	}
-	for _, s := range []string{strings.ReplaceAll(f, "\n", "\r\n"), fragments() + f, callFrame(`{"script":"` + strings.Repeat("a", 6000) + `"}`)} {
+	longArgs := strings.Replace(testArgs, "echo hi", strings.Repeat("a", 6000), 1)
+	for _, s := range []string{strings.ReplaceAll(f, "\n", "\r\n"), fragments() + f, callFrame(longArgs)} {
 		if v, err := readStream(strings.NewReader(s), cfg); err != nil || v.Call == nil {
 			t.Fatal(err)
 		}
 	}
 }
 
-func TestArgumentsAndHistory(t *testing.T) {
-	for _, s := range []string{`null`, `[]`, `{}`, `{"script":" "}`, `{"script":"\u0000"}`, `{"script":"x","script":"y"}`,
-		`{"script":"x","timeout_s":0}`, `{"script":"x","timeout_s":1.1}`, `{"script":"x","timeout_s":999999999999}`,
-		`{"script":"x","workspace_access":"all"}`, `{"script":"x","endpoint":"http://example.org"}`, `{"script":"x","model":"m"}`} {
-		if _, err := parseArguments(s); !errors.Is(err, errArguments) {
-			t.Fatal(s, err)
+func TestStrictShellArguments(t *testing.T) {
+	cfg := Config{EnableShell: true, MaxEventBytes: 4096, MaxResponseBytes: 4096, MaxArgumentBytes: 1024}
+	for _, s := range []string{
+		`null`, `[]`, `{}`, `{"script":"x"}`,
+		`{"script":"x","workspace_access":null}`, `{"script":"x","timeout_s":null}`,
+		`{"workspace_access":null,"timeout_s":null}`,
+		`{"script":"x","workspace_access":null,"TIMEOUT_S":null}`,
+		`{"script":"x","workspace_access":null,"timeout_s":null,"model":"m"}`,
+		`{"script":"x","script":"y","workspace_access":null,"timeout_s":null}`,
+		`{"script":null,"workspace_access":null,"timeout_s":null}`,
+		`{"script":" ","workspace_access":null,"timeout_s":null}`,
+		`{"script":"\u0000","workspace_access":null,"timeout_s":null}`,
+		`{"script":"x","workspace_access":"all","timeout_s":null}`,
+		`{"script":"x","workspace_access":"","timeout_s":null}`,
+		`{"script":"x","workspace_access":null,"timeout_s":0}`,
+		`{"script":"x","workspace_access":null,"timeout_s":1.1}`,
+		`{"script":"x","workspace_access":null,"timeout_s":999999999999}`,
+	} {
+		if v, err := readStream(strings.NewReader(callFrame(s)), cfg); !errors.Is(err, errArguments) || v.Call != nil {
+			t.Errorf("unexpected tool proposal for %s: %v, %v", s, v.Call, err)
 		}
 	}
+	call, err := parseArguments(`{"script":"x","workspace_access":null,"timeout_s":null}`)
+	if err != nil || call.Script != "x" || call.WorkspaceAccess != "" || call.Timeout != nil {
+		t.Fatal("explicit null did not select host defaults", call, err)
+	}
+	for _, access := range []string{"none", "read_only", "read_write"} {
+		call, err := parseArguments(fmt.Sprintf(`{"timeout_s":1,"workspace_access":%q,"script":"x"}`, access))
+		if err != nil || call.WorkspaceAccess != access || call.Timeout == nil || *call.Timeout != time.Second {
+			t.Fatal("lost explicit shell options", call, err)
+		}
+	}
+}
+
+func TestArgumentsAndHistory(t *testing.T) {
 	c := config("")
 	c.EnableShell, c.SIWC = true, true
 	g := newTestGateway(t, c)
