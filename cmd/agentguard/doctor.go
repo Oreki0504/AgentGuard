@@ -10,12 +10,13 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/Oreki0504/AgentGuard/internal/config"
 	"github.com/Oreki0504/AgentGuard/internal/hostcheck"
 	agruntime "github.com/Oreki0504/AgentGuard/internal/runtime"
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
+	"github.com/Oreki0504/AgentGuard/internal/task"
+	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
 
 // Host paths doctor inspects. Variables so tests can point them elsewhere.
@@ -79,13 +80,14 @@ func cmdDoctor(args []string, d deps) int {
 
 	// Host resources against the minimum (rule two: cgroup-aware).
 	root, rootErr := d.resolveCgroupRoot(*cgroupRoot)
-	capacityOK := false
+	var capacity *hostcheck.Capacity
+	var available *hostcheck.Availability
 	if rootErr != nil {
 		r.add("host", "cgroup", statusFail, "%v", rootErr)
 	} else if c, err := d.host.Capacity(root); err != nil {
 		r.add("host", "capacity", statusFail, "%v", err)
 	} else {
-		capacityOK = true
+		capacity = &c
 		min := hostcheck.DefaultMinimum
 		status := func(ok bool) checkStatus {
 			if ok {
@@ -93,9 +95,9 @@ func cmdDoctor(args []string, d deps) int {
 			}
 			return statusFail
 		}
-		r.add("host", "memory", status(c.MemoryBytes.Value >= float64(min.MemoryBytes)), "%s (limited by %s; minimum 4 GB, recommended 8 GB)",
-			hostcheck.FormatBytes(c.MemoryBytes.Value), c.MemoryBytes.Source)
-		r.add("host", "cpu", status(c.CPUs.Value >= min.CPUs), "%g vCPU (limited by %s; minimum %g)", c.CPUs.Value, c.CPUs.Source, min.CPUs)
+		r.add("host", "memory", status(c.MemoryBytes.Value >= float64(min.MemoryBytes)), "%s (limited by %s, minimum %s, recommended 4 GB)",
+			hostcheck.FormatBytes(c.MemoryBytes.Value), c.MemoryBytes.Source, min.MemoryRequirement(c.MemoryBytes.Value))
+		r.add("host", "cpu", status(c.CPUs.Value >= min.CPUs), "%g vCPU (limited by %s, minimum %g, recommended 2)", c.CPUs.Value, c.CPUs.Source, min.CPUs)
 		r.add("host", "pids", status(c.PIDs.Value >= float64(min.PIDs)), "%.0f (limited by %s; minimum %d)", c.PIDs.Value, c.PIDs.Source, min.PIDs)
 		for _, w := range c.Warnings {
 			r.add("host", "warning", statusWarn, "%s", w)
@@ -103,6 +105,7 @@ func cmdDoctor(args []string, d deps) int {
 		if a, err := d.host.Availability(root); err != nil {
 			r.add("host", "available now", statusWarn, "cannot check admission: %v", err)
 		} else {
+			available = &a
 			state := statusInfo
 			if a.PIDs.Value < agruntime.MinTasks {
 				state = statusWarn
@@ -180,8 +183,8 @@ func cmdDoctor(args []string, d deps) int {
 		r.add("config", "file", statusFail, "%v", err)
 	} else {
 		r.add("config", "file", statusOK, "%s", loaded.Source())
-		if capacityOK && rootErr == nil {
-			describeLimits(&r, loaded, root, d)
+		if capacity != nil {
+			describeLimits(&r, loaded, *capacity, available)
 		} else {
 			r.add("config", "limits", statusWarn, "unavailable until host capacity can be measured")
 		}
@@ -239,18 +242,9 @@ func memoryChild(root string) string {
 	return ""
 }
 
-func describeLimits(r *report, loaded config.Loaded, root string, d deps) {
+func describeLimits(r *report, loaded config.Loaded, capacity hostcheck.Capacity, available *hostcheck.Availability) {
 	f := loaded.File
-	rt, err := agruntime.New(agruntime.Config{
-		CgroupRoot: root,
-		Host:       d.host,
-		Baseline: agruntime.Baseline{
-			MaxTimeout: time.Duration(f.Limits.MaxTimeout), MaxMemoryBytes: int64(f.Limits.MaxMemory),
-			HostReserveBytes: int64(f.Limits.HostReserve), MaxTasks: f.Limits.MaxTasks, MaxCPUMilliCores: f.Limits.MaxCPU.MilliCores(),
-		},
-		Admission: agruntime.Admission{MinFreeMemoryBytes: int64(f.Admission.MinFreeMemory)},
-		Lifecycle: agruntime.Lifecycle{OnGuestExit: f.Lifecycle.OnGuestExit, TerminationGrace: time.Duration(f.Lifecycle.TerminationGrace)},
-	})
+	settings, err := runtimeSettings(f).ResolveLimits(capacity)
 	if err != nil {
 		var insufficient *hostcheck.InsufficientError
 		if errors.As(err, &insufficient) {
@@ -260,7 +254,7 @@ func describeLimits(r *report, loaded config.Loaded, root string, d deps) {
 		r.add("config", "limits", statusFail, "%v", err)
 		return
 	}
-	b := rt.Baseline()
+	b := settings.Baseline
 	source := func(configured bool) string {
 		if configured {
 			return loaded.Source()
@@ -277,6 +271,48 @@ func describeLimits(r *report, loaded config.Loaded, root string, d deps) {
 	r.add("limits", "host_reserve", statusInfo, "%s (%s)", hostcheck.FormatBytes(float64(b.HostReserveBytes)), source(f.Limits.HostReserve != 0))
 	r.add("limits", "max_tasks", statusInfo, "%d (%s)", b.MaxTasks, source(f.Limits.MaxTasks != 0))
 	r.add("limits", "max_cpu", statusInfo, "%g (%s)", float64(b.MaxCPUMilliCores)/1000, source(f.Limits.MaxCPU != 0))
+	r.add("admission", "min_free_memory", statusInfo, "%s (%s)", hostcheck.FormatBytes(float64(settings.Admission.MinFreeMemoryBytes)), source(f.Admission.MinFreeMemory != 0))
+	run, err := resolveRunResources(f, b, nil, workload.ResourceSpec{})
+	if err == nil {
+		err = b.CheckResources(run)
+	}
+	if err != nil {
+		r.add("limits", "defaults", statusFail, "%v", err)
+	} else {
+		describeCapacity(r, "run", run, settings.Admission, available)
+	}
+	for _, profile := range []string{task.Shell, task.Go} {
+		resources, err := task.ProfileResources(profile, b)
+		if err != nil {
+			r.add("capacity now", profile, statusWarn, "%v", err)
+			continue
+		}
+		// A longer timeout can be valid for run but exceed the native
+		// single-command ceiling. Check the same defaults as task.
+		if err := configureTask(&task.Sandbox{Profile: profile}, f, false); err != nil {
+			r.add("capacity now", profile, statusFail, "%v", err)
+			continue
+		}
+		describeCapacity(r, profile, resources, settings.Admission, available)
+	}
+}
+
+func describeCapacity(r *report, profile string, resources workload.ResourceSpec, admission agruntime.Admission, available *hostcheck.Availability) {
+	if available == nil {
+		r.add("capacity now", profile, statusWarn, "unknown until headroom can be measured")
+		return
+	}
+	resources, err := admission.Fit(resources, *available)
+	if err != nil {
+		r.add("capacity now", profile, statusWarn, "%v", err)
+		return
+	}
+	extra := ""
+	if profile == task.Go {
+		extra = ", " + agruntime.GoParallelismEnv(resources) + " (toolchain checked at task start)"
+	}
+	r.add("capacity now", profile, statusInfo, "%s cap, %g vCPU, %d tasks%s",
+		hostcheck.FormatBytes(float64(resources.MemoryBytes)), float64(resources.CPUMilliCores)/1000, resources.MaxTasks, extra)
 }
 
 func printReport(w io.Writer, r *report) {
@@ -290,7 +326,7 @@ func printReport(w io.Writer, r *report) {
 		fmt.Fprintf(w, "  %s %-20s %s\n", marks[c.Status], c.Name, c.Detail)
 	}
 	if r.ok() {
-		fmt.Fprintln(w, "\nResult: ready for agentguard run")
+		fmt.Fprintln(w, "\nStatic checks passed. Available resources are checked again at launch.")
 	} else {
 		fmt.Fprintln(w, "\nResult: not ready (see ✗ above)")
 	}
