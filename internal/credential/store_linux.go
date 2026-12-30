@@ -29,12 +29,21 @@ type account struct {
 	Client  string `json:"client_id,omitempty"`
 	Subject string `json:"subject,omitempty"`
 	// Changes on every login. In-flight tasks cannot follow a re-login.
-	Session string    `json:"session,omitempty"`
-	ID      string    `json:"id_token,omitempty"`
-	Access  string    `json:"access_token,omitempty"`
-	Refresh string    `json:"refresh_token,omitempty"`
-	Scope   string    `json:"scope,omitempty"`
-	Expiry  time.Time `json:"expiry,omitzero"`
+	Session string        `json:"session,omitempty"`
+	ID      string        `json:"id_token,omitempty"`
+	Access  string        `json:"access_token,omitempty"`
+	Refresh string        `json:"refresh_token,omitempty"`
+	Scope   string        `json:"scope,omitempty"`
+	Expiry  time.Time     `json:"expiry,omitzero"`
+	Pending *pendingGrant `json:"pending,omitempty"`
+}
+
+// A provider may rotate the refresh token before its signing keys are
+// available. Keep the new bearer separate from the usable access_token.
+type pendingGrant struct {
+	ID     string    `json:"id_token"`
+	Access string    `json:"access_token"`
+	Expiry time.Time `json:"expiry"`
 }
 
 func (a account) registration() account {

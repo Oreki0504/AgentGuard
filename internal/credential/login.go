@@ -196,11 +196,13 @@ func login(ctx context.Context, client *http.Client, openBrowser func(string) er
 		if err != nil {
 			return err
 		}
-		next, err := validate(ctx, client, a, t, nonce)
-		if err != nil {
+		if err := a.accept(t, true); err != nil {
 			return err
 		}
-		next.Session = rand.Text()
-		return save(fd, next)
+		if err := a.verify(ctx, client, nonce); err != nil {
+			return err
+		}
+		a.Session = rand.Text()
+		return save(fd, a)
 	})
 }

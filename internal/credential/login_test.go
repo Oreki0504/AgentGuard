@@ -223,6 +223,138 @@ func createGrant(t *testing.T, path string) {
 	}
 }
 
+func TestRefreshKeyServiceRecovery(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{
+		"unavailable", "network", "empty_keys", "malformed_keys", "mixed_keys",
+		"cancel", "wrong_subject", "wrong_signature", "logout",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			path := privateStore(t)
+			createGrant(t, path)
+			invalid := scenario == "wrong_subject" || scenario == "wrong_signature"
+			verificationKey := &key.PublicKey
+			if scenario == "wrong_signature" {
+				other, err := rsa.GenerateKey(rand.Reader, 2048)
+				if err != nil {
+					t.Fatal(err)
+				}
+				verificationKey = &other.PublicKey
+			}
+			keys, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: verificationKey, Use: "sig", Algorithm: "RS256"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub := "local"
+			if scenario == "wrong_subject" {
+				sub = "different"
+			}
+			claims, _ := json.Marshal(map[string]any{"sub": sub, "iss": issuer, "aud": "issued", "exp": time.Now().Add(time.Hour).Unix()})
+			sig, err := signer.Sign(claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := sig.CompactSerialize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := json.Marshal(tokens{ID: id, Access: "new-marker", Refresh: "rotated-marker", Type: "Bearer", Expires: 3600})
+			var exchanges, fetches, revoked atomic.Int32
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case tokenEndpoint:
+					if exchanges.Add(1) != 1 || r.FormValue("refresh_token") != "rotate-marker" {
+						t.Error("consumed a refresh token twice")
+					}
+					return reply(string(body), 200), nil
+				case keySetURL:
+					if fetches.Add(1) == 1 {
+						switch scenario {
+						case "network":
+							return nil, errors.New("private-marker")
+						case "empty_keys":
+							return reply(`{"keys":[]}`, 200), nil
+						case "malformed_keys":
+							return reply(`{"keys":[{"kty":"RSA","alg":"RS256"}]}`, 200), nil
+						case "cancel":
+							cancel()
+							return nil, context.Canceled
+						default:
+							return reply("private-marker", 503), nil
+						}
+					}
+					if scenario == "mixed_keys" {
+						return reply(strings.Replace(string(keys), `"keys":[`, `"keys":[{"kty":"unknown","alg":"unknown"},`, 1), 200), nil
+					}
+					return reply(string(keys), 200), nil
+				case revokeEndpoint:
+					if r.FormValue("token") == "rotated-marker" {
+						revoked.Add(1)
+					}
+					return reply("", 200), nil
+				}
+				return nil, errors.New("unexpected request")
+			})}
+			source, err := bind(ctx, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if token, err := source(ctx); !errors.Is(err, errKeys) || token != "" || strings.Contains(err.Error(), "marker") {
+				t.Fatal("unverified token returned or diagnostic leaked", err)
+			}
+			var expiry time.Time
+			if err := locked(t.Context(), path, func(_ int, a account) error {
+				if a.Session != "one" || a.Subject != "local" || a.Access != "" || a.Refresh != "rotated-marker" || a.Pending == nil {
+					return errors.New("lost rotation or made unverified grant active")
+				}
+				expiry = a.Pending.Expiry
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "logout" {
+				if err := logout(t.Context(), client); err != nil || revoked.Load() != 1 {
+					t.Fatal("did not revoke pending rotation", err)
+				}
+			} else {
+				restart, err := bind(t.Context(), client)
+				if err != nil {
+					t.Fatal("lost login after temporary failure", err)
+				}
+				token, err := restart(t.Context())
+				if invalid {
+					if !errors.Is(err, errAuthorization) || token != "" {
+						t.Fatal("failed to reject invalid grant", err)
+					}
+				} else if err != nil || token != "new-marker" || exchanges.Load() != 1 || fetches.Load() != 2 {
+					t.Fatal("failed to recover verified rotation", err)
+				} else if err := locked(t.Context(), path, func(_ int, a account) error {
+					if a.Pending != nil || a.Session != "one" || !a.Expiry.Equal(expiry) {
+						return errors.New("revalidation changed the generation or lifetime")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if invalid || scenario == "logout" {
+				if _, err := source(t.Context()); !errors.Is(err, errLogin) {
+					t.Fatal("old binding still usable", err)
+				}
+			}
+		})
+	}
+}
+
 func TestSerializedRefreshAndLogout(t *testing.T) {
 	path := privateStore(t)
 	createGrant(t, path)
