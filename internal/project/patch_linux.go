@@ -32,6 +32,15 @@ func (s *Snapshot) writePatch(ctx context.Context, workspacePath string, w io.Wr
 		if err := t.walk("."); err != nil {
 			return err
 		}
+		// A directory can still contain excluded files in the checkout.
+		// Git can accept --check and then delete tracked children before
+		// failing to replace that nonempty directory. Check every imported
+		// directory, including implicit parents, before emitting any hunk.
+		for _, name := range s.manifest.Directories {
+			if info, ok := t.entries[name]; ok && !info.IsDir() {
+				return errors.New("directory replaced by file")
+			}
+		}
 		// Only retain the metadata of the drained workspace. Read and emit
 		// one file at a time, in lexical order, with a single bounded buffer.
 		names := make(map[string]bool, len(s.files))

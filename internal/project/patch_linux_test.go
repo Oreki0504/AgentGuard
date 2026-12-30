@@ -70,6 +70,31 @@ func TestWritePatch(t *testing.T) {
 	}
 }
 
+func TestRejectDirectoryReplacedByFile(t *testing.T) {
+	for _, kind := range []string{"empty", "contents", "excluded"} {
+		t.Run(kind, func(t *testing.T) {
+			source, work := t.TempDir(), t.TempDir()
+			put(t, source, "src/keep", "before")
+			if err := os.Mkdir(filepath.Join(source, "src/sub"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if kind != "empty" {
+				put(t, source, "src/sub/file", "original")
+			}
+			if kind == "excluded" {
+				put(t, source, "src/sub/.env", "not imported")
+			}
+			s := snapshot(t, source, "src")
+			put(t, work, "src/keep", "after")
+			put(t, work, "src/sub", "replacement")
+			var buf bytes.Buffer
+			if err := s.WritePatch(t.Context(), work, &buf); err == nil || buf.Len() != 0 {
+				t.Fatalf("directory replacement reached patch writer: %v, %d bytes", err, buf.Len())
+			}
+		})
+	}
+}
+
 func TestRejectUnsafeOutputs(t *testing.T) {
 	base := t.TempDir()
 	put(t, base, "selected/f", "x")
