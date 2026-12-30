@@ -42,6 +42,9 @@ type Request struct {
 	WorkingDir string
 	Env        []string
 	Timeout    time.Duration
+	// Stdin remains caller-owned. An *os.File is passed directly to the
+	// child. For other readers, a blocked Read may outlive Run after the
+	// I/O deadline. The caller must arrange to unblock such reads.
 	Stdin      io.Reader
 	ExtraFiles []*os.File
 	Startup    *Startup

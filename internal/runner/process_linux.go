@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -36,9 +37,10 @@ func waitChild(pid, options int) error {
 // the child first. This preserves cancellation of a group whose exited leader
 // left descendants holding its pipes, as well as exec's bounded I/O wait.
 type commandIO struct {
-	parent []*os.File
-	child  []*os.File
-	copy   []func() error
+	parent  []*os.File
+	child   []*os.File
+	copy    []func() error
+	outputs sync.WaitGroup
 }
 
 func (s *commandIO) output(dst io.Writer) (*os.File, error) {
@@ -48,7 +50,9 @@ func (s *commandIO) output(dst io.Writer) (*os.File, error) {
 	}
 	s.parent = append(s.parent, r)
 	s.child = append(s.child, w)
+	s.outputs.Add(1)
 	s.copy = append(s.copy, func() error {
+		defer s.outputs.Done()
 		defer r.Close()
 		_, err := io.Copy(dst, r)
 		return err
@@ -97,6 +101,7 @@ func (s *commandIO) watch(cmd *exec.Cmd) <-chan completion {
 	for _, file := range s.child {
 		_ = file.Close()
 	}
+	// A late stdin result must never block its sender after watch returns.
 	copied := make(chan error, len(s.copy))
 	for _, copy := range s.copy {
 		go func() { copied <- copy() }()
@@ -121,8 +126,12 @@ func (s *commandIO) watch(cmd *exec.Cmd) <-chan completion {
 				}
 			case <-timer.C:
 				s.close()
-				<-copied
-				ioErr = exec.ErrWaitDelay
+				// Closing our pipes stops output reads and stdin writes, but
+				// cannot interrupt a caller's Read. Join the buffer writers
+				// before Run snapshots them and allow the child to be reaped.
+				s.outputs.Wait()
+				done <- completion{exitErr: exitErr, ioErr: exec.ErrWaitDelay}
+				return
 			}
 		}
 		done <- completion{exitErr: exitErr, ioErr: ioErr}

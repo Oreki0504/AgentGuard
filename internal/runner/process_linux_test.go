@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -248,3 +249,64 @@ func TestRunCopiesInputAndAllowsEarlyStdinClose(t *testing.T) {
 type failingReader struct{ err error }
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestBlockedStdinDoesNotDelayReaping(t *testing.T) {
+	for _, mode := range []string{"exit", "timeout", "cancel", "startup-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, w := io.Pipe()
+			defer r.Close()
+			defer w.Close()
+			// Only the caller can release this Read. A regression must fail
+			// without wedging the entire suite.
+			rescue := time.AfterFunc(3*time.Second, func() { w.Close() })
+			defer rescue.Stop()
+			var pid int
+			startupErr := errors.New("startup rejected")
+			req := Request{
+				Command: "/bin/cat", Stdin: struct{ io.Reader }{r},
+				Hooks: Hooks{OnStarted: func(child int) error {
+					pid = child
+					if mode == "cancel" {
+						cancel()
+					}
+					return nil
+				}},
+			}
+			switch mode {
+			case "exit":
+				req.Command, req.Args = "/bin/sh", []string{"-c", "printf output; printf diagnostic >&2"}
+			case "timeout":
+				req.Timeout = 100 * time.Millisecond
+			case "startup-failure":
+				req.Startup = &Startup{Timeout: time.Second, Wait: func(context.Context) error { return startupErr }}
+			}
+			result, err := Run(ctx, req)
+			if !rescue.Stop() {
+				t.Fatal("Run waited for the caller to unblock stdin")
+			}
+			if pid == 0 {
+				t.Fatal("child did not start", err)
+			}
+			if _, e := syscall.Wait4(pid, nil, syscall.WNOHANG, nil); e != syscall.ECHILD {
+				t.Fatalf("child was not reaped: %v", e)
+			}
+			switch mode {
+			case "exit":
+				if !errors.Is(err, exec.ErrWaitDelay) || result.ExitCode != 0 || result.Stdout != "output" || result.Stderr != "diagnostic" {
+					t.Fatalf("lost output or drain timeout: %+v, %v", result, err)
+				}
+			case "startup-failure":
+				if !errors.Is(err, startupErr) {
+					t.Fatal("lost startup failure", err)
+				}
+			default:
+				if err != nil || result.TimedOut != (mode == "timeout") || result.Canceled != (mode == "cancel") {
+					t.Fatalf("lost termination reason: %+v, %v", result, err)
+				}
+			}
+		})
+	}
+}
