@@ -52,13 +52,18 @@ if [ "$2" = /usr/local/libexec/agentguard-bootstrap ]; then
 fi
 exec /usr/bin/cmp "$@"
 `, 0700)
-			for _, tool := range []string{"sed", "mkdir", "go"} {
+			for _, tool := range []string{"sed", "mkdir"} {
 				write("tools/"+tool, "#!/bin/sh\nprintf '"+tool+"\\n' >> \"$TEST_EVENTS\"\nexit 77\n", 0700)
 			}
+			write("tools/go", `#!/bin/sh
+printf 'go %s\n' "$AGENTGUARD_CHECKED_LAUNCHER" >> "$TEST_EVENTS"
+exit 77
+`, 0700)
 			events := filepath.Join(root, "events")
 			cmd := exec.Command("/bin/sh", entry, "-run", "^SelectedCase$")
 			cmd.Env = []string{"PATH=" + filepath.Join(root, "tools") + ":/usr/bin:/bin",
-				"AGENTGUARD_LAUNCHER=" + launcher, "TEST_BOOTSTRAP=" + bootstrap, "TEST_EVENTS=" + events}
+				"AGENTGUARD_LAUNCHER=" + launcher, "AGENTGUARD_CHECKED_LAUNCHER=/stale",
+				"TEST_BOOTSTRAP=" + bootstrap, "TEST_EVENTS=" + events}
 			if mode == "matching" {
 				cmd.Env = append(cmd.Env, "AGENTGUARD_CGROUP_ROOT="+filepath.Join(root, "scope"))
 			}
@@ -75,7 +80,7 @@ exec /usr/bin/cmp "$@"
 				want += "cmp /usr/local/libexec/agentguard-bootstrap\n"
 			}
 			if mode == "matching" {
-				want += "go\n"
+				want += "go " + launcher + "\n"
 			}
 			if string(data) != want || strings.Contains(string(data), "mkdir\n") {
 				t.Fatalf("unexpected operation order: %q, command output %q", data, out)

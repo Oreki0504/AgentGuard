@@ -186,6 +186,9 @@ func cmdTask(args []string, d deps) int {
 		fmt.Fprintln(d.stderr, usage)
 		return exitUsage
 	}
+	if !d.launcherMatchesCheck(c.Launcher) {
+		return exitUsage
+	}
 	for _, name := range []*string{&c.Project, &c.Output, &c.GoRoot} {
 		if *name == "" {
 			continue

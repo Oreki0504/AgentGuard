@@ -14,6 +14,8 @@ export AGENTGUARD_LAUNCHER
 # Reject stale or missing installed artifacts before changing any cgroup state.
 cmp "$repo/bin/agentguard-launcher" "$AGENTGUARD_LAUNCHER"
 cmp "$repo/bin/agentguard-bootstrap" /usr/local/libexec/agentguard-bootstrap
+# Bind the preflight to the CLI's final flag value, even through a test harness.
+export AGENTGUARD_CHECKED_LAUNCHER="$AGENTGUARD_LAUNCHER"
 if [ -z "${AGENTGUARD_CGROUP_ROOT:-}" ]; then
   scope=$(sed -n 's/^0:://p' /proc/self/cgroup)
   case "$scope" in */run-*.scope) ;; *) echo 'Use a dedicated systemd-run --user --scope -p Delegate=yes scope.' >&2; exit 1;; esac

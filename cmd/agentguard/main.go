@@ -54,6 +54,16 @@ type deps struct {
 	runDirect         func(context.Context, runner.Request) (runner.Result, error)
 }
 
+// The wrapper can require the path it checked, never select an executable.
+// The Runtime still validates the selected file and its ancestors.
+func (d deps) launcherMatchesCheck(selected string) bool {
+	if checked := d.getenv("AGENTGUARD_CHECKED_LAUNCHER"); checked != "" && checked != selected {
+		fmt.Fprintln(d.stderr, "agentguard: --launcher must match the path checked by with-delegation.sh (AGENTGUARD_LAUNCHER)")
+		return false
+	}
+	return true
+}
+
 type realHost struct{ env hostcheck.Env }
 
 func (h realHost) Capacity(root string) (hostcheck.Capacity, error) {
@@ -161,6 +171,9 @@ func cmdRun(args []string, d deps) int {
 	}
 	if *unsafeDirect && (*workspace != "" || *scratch != "") {
 		fmt.Fprintln(d.stderr, "agentguard: --workspace and --scratch require the sandbox")
+		return exitUsage
+	}
+	if !*unsafeDirect && !d.launcherMatchesCheck(*launcher) {
 		return exitUsage
 	}
 

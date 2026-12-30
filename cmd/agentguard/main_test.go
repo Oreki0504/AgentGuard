@@ -191,6 +191,48 @@ func TestRunSandboxesByDefault(t *testing.T) {
 	}
 }
 
+func TestDelegatedLauncherAgreement(t *testing.T) {
+	const custom = "/opt/agentguard/launcher"
+	for _, args := range [][]string{
+		{"run", "--", "/bin/true"},
+		{"doctor"},
+		{"task", "--project", "/project", "--input", "f", "--output", "/out",
+			"--goal", "private", "--model", "example", "--auth", "api-key"},
+	} {
+		h := newHarness(t, hostWithMemory(8))
+		h.environ["AGENTGUARD_LAUNCHER"] = custom
+		h.environ["AGENTGUARD_CHECKED_LAUNCHER"] = custom
+		if code := run(args, h.deps); code != exitUsage || h.host.calls != 0 || h.runtimes != 0 ||
+			!strings.Contains(h.err.String(), "--launcher") || strings.Contains(h.err.String(), "private") {
+			t.Errorf("%s used a different launcher: exit %d, %s", args[0], code, h.err.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		checked, want string
+		flags         []string
+	}{
+		{"", defaultLauncher, nil},
+		{"", custom, []string{"--launcher", custom}},
+		{defaultLauncher, defaultLauncher, nil},
+		{custom, custom, []string{"--launcher=" + custom}},
+		{defaultLauncher, "", []string{"--launcher", custom}},
+	} {
+		h := newHarness(t, hostWithMemory(8))
+		h.environ["AGENTGUARD_LAUNCHER"] = "/ignored/test/setting"
+		h.environ["AGENTGUARD_CHECKED_LAUNCHER"] = tc.checked
+		args := append([]string{"run"}, tc.flags...)
+		code := run(append(args, "--", "/bin/echo", "--launcher", "guest-argument"), h.deps)
+		if tc.want == "" {
+			if code != exitUsage || h.runtimes != 0 {
+				t.Fatal("explicit override escaped the wrapper check")
+			}
+		} else if code != 0 || h.runtimes != 1 || h.rt.config.Sandbox.Launcher != tc.want {
+			t.Errorf("flags %v: code=%d config=%+v", tc.flags, code, h.rt.config.Sandbox)
+		}
+	}
+}
+
 func TestRunRequiresDelegationOnlyForSandbox(t *testing.T) {
 	h := newHarness(t, hostWithMemory(8))
 	delete(h.environ, "AGENTGUARD_CGROUP_ROOT")

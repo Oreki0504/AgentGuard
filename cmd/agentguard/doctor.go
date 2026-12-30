@@ -70,6 +70,9 @@ func cmdDoctor(args []string, d deps) int {
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
+	if !d.launcherMatchesCheck(*launcher) {
+		return exitUsage
+	}
 
 	var r report
 	r.add("agentguard", "version", statusInfo, "%s (commit %s, launcher protocol v%d)", version, commit(), linux.Version)
