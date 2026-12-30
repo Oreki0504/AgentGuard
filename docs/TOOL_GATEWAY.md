@@ -267,12 +267,14 @@ Providing only one variable fails. Skips do not establish sandbox acceptance.
 ## Native profile binding
 
 The native host supplies a managed copy of the admitted snapshot. The
-profile fixes `/workspace`, the shell, environment and per-Workload
-limits. The host can lower the binding to read-only for verification.
+profile fixes `/workspace`, the shell and per-Workload ceilings. The Runtime
+fits the Go memory limit to live headroom at each launch. The host can
+lower the binding to read-only for verification.
 The Go rule requires both a qualified toolchain and a separate private
-cache filesystem. Its script limit accounts for the larger fixed
-environment. It denies `workspace_access=none`. The Shell profile can
-grant an empty, temporary workspace for that access mode.
+cache filesystem. Its script limit accounts for the profile environment,
+including the Runtime-selected `GOMAXPROCS`. It denies `workspace_access=none`.
+The Shell profile can grant an empty, temporary workspace for that access
+mode.
 
 With [controlled networking](NETWORK_GATEWAY.md) the Runtime checks that
 all policy rules belong to the same Task and subject as its Network Gateway.
@@ -297,7 +299,7 @@ and attempts to rebind the task. An exact miss always ends in denial.
 
 A shell request supplies bounded script text, an optional workspace
 mode and an optional timeout. The Gateway constructs `/bin/sh -c` in
-`/workspace` with the profile's fixed environment. The 16 KiB request
+`/workspace` with the profile's host-controlled environment. The 16 KiB request
 limit includes the fixed command fields. With `PATH=/bin` and `LC_ALL=C`,
 the base shell profile leaves `MaxShellScriptBytes` (16,344) for the
 UTF-8 script. `ShellRule.ScriptLimit()` accounts for additional environment

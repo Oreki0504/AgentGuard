@@ -25,9 +25,11 @@ expected by the client. The command does not inspect installed files.
 Old components fail closed. Run tasks as a regular user.
 
 Run `bin/agentguard doctor` in the intended scope before the first task.
-The runtime requires an effective capacity of at least 3.5 GiB of memory
-(a nominal 4 GB host), one CPU and 512 PIDs, including cgroup limits.
-The host checks these separately from the per-Workload limits below.
+The runtime requires an effective capacity of at least 1.75 GiB of memory
+(a nominal 2 GB host), one CPU and 128 PIDs, including cgroup limits.
+Two CPUs and 4 GB of memory are recommended. Doctor reports the current
+per-profile resource budgets before project selection. Each Workload checks
+headroom again at launch.
 Login and model listing alone do not exercise the sandbox.
 
 The reference host needs cgroup v2 with CPU, memory, swap and PID controls,
@@ -65,6 +67,14 @@ controllers, set `AGENTGUARD_CGROUP_ROOT` to its absolute path and invoke
 `sh scripts/with-delegation.sh` directly. The wrapper respects a configured
 root. Keep the manager outside the Workload subtree. A positive doctor
 result alone cannot qualify a volume or a toolchain.
+
+`run`, `task` and `doctor` use `/usr/local/libexec/agentguard-launcher`
+unless you explicitly pass `--launcher`. The wrapper and test scripts use
+`AGENTGUARD_LAUNCHER` for their own checks. The wrapper exports the path
+it compared as `AGENTGUARD_CHECKED_LAUNCHER`. The CLI rejects a mismatch
+before opening a task or checking the host. For a custom installation,
+use the same absolute path for `AGENTGUARD_LAUNCHER` and `--launcher`
+and install a matching AppArmor policy. The normal trust checks still apply.
 
 ## Try a task without a model
 
@@ -110,6 +120,13 @@ Only file data is staged. A selection of directories containing no
 admitted files cannot start a task. Inspect your selection before a live
 run by using the same inputs with `--read-only --script ':'`.
 
+After inspecting metadata and before opening any selected file for
+reading, the task checks available memory and PIDs. The selected file
+bytes must fit alongside the profile minimum and `min_free_memory`.
+If the live probe fails or reports insufficient headroom, the task reports
+`rejected_admission` and stops before writing `manifest.json`, starting
+Go qualification, opening private volumes or requesting a model response.
+
 ## Execution profiles
 
 | Limit or mount | Shell (default) | Go |
@@ -122,7 +139,8 @@ run by using the same inputs with `--read-only --script ':'`.
 | Private noexec `/tmp` | 16 MiB | 64 MiB |
 | Private executable `/build` | Absent | 512 MiB |
 | Read-only `/opt/go` | Absent | Pinned toolchain |
-| Memory / CPUs / tasks per Workload | 128 MiB / 0.5 / 128 | 2 GiB / 2 / 256 |
+| Memory per Workload | 128 MiB | 512 MiB to 2 GiB |
+| Maximum CPUs / tasks per Workload | 0.5 / 128 | 2 / 256 |
 
 Filesystem metadata consumes capacity. A selection at the logical input
 limit can still fail to fit. Mounts have separate backing. Workload memory
@@ -183,6 +201,11 @@ GOWORK=off
 GOENV=off
 ```
 
+The host also sets `GOMAXPROCS=1` when the admitted CPU limit is below
+two cores or the memory cap is below 1 GiB. Otherwise it sets
+`GOMAXPROCS=2`. This controls default build parallelism. The cgroup limits
+remain in force even when a script overrides its environment.
+
 The initial target is one pure Go module using its own packages and
 the standard library. Dependency fetching remains unsupported. Go can
 execute arbitrary newly built binaries under `/build`. Its contents,
@@ -220,13 +243,26 @@ complete streamed response before passing a proposed script to the
 | `--max-turns` | 32 | Charge at dispatch, including a failed provider call. A pre-dispatch denial spends zero. |
 | `--max-shell-calls` | 0 (uncapped) | Charge once per admitted script. A policy denial spends zero. |
 | `--deadline` | 30m | Finite task clock from setup through publication. |
-| `--shell-timeout` | 10m | Default for a command or probe. A tool can request up to 1h within the task deadline. |
+| `--shell-timeout` | `defaults.timeout` or 10m | Default for a command or probe. A tool can request up to the smaller of 1h and `limits.max_timeout` within the task deadline. |
 | `--startup-timeout` | 5s | Per-Workload launch limit, at most 30s. |
 | `--context-window` | Unknown | Optional trusted model context size for the meter. |
 | Provider operation | 2m | Also bounded by remaining task time. |
 | Encoded request / SSE response | 4 MiB / 8 MiB | Hard byte ceilings, with 2 MiB per event and 128 KiB per tool argument payload. |
 | Tool request | 16 KiB | Includes fixed command, working directory, arguments and profile environment. |
 | Shell stdout / stderr | 64 KiB each | Per observation, with explicit truncation flags. The underlying Runner caps each capture at 1 MiB. |
+
+The [host configuration](../README.md#configuring-limits) applies to every
+native command and the offline Go probe. `--config` takes precedence over
+`AGENTGUARD_CONFIG` and the default file. Host limits, admission and
+lifecycle apply to both profiles. CPU and task limits follow the smaller
+of the profile target and the effective host ceiling. Shell needs its full
+128 MiB. Go qualification and every project command can each use up to
+2 GiB, capped by the effective ceiling and current available memory minus
+`min_free_memory`. If less than 512 MiB fits, the Go command is refused.
+Larger projects may need a higher cap to finish. The built-in 10m command
+default is shortened automatically to fit the host timeout ceiling.
+An operator default above one hour can be valid for `run`. The native
+profiles require a shorter default or a valid explicit `--shell-timeout`.
 
 The model receives one fresh meter reading with every request. It sees the
 current turn, later turns, admissions, elapsed and remaining time, estimated
@@ -248,6 +284,12 @@ Cleanup still drains resources when the deadline has expired.
 | 2 | Invalid CLI usage |
 | 3 | Clean turn exhaustion with no answer |
 | 124 / 130 | Task deadline / cancellation |
+
+In script mode a single command timeout stops the sequence with exit 1
+and reason `script_timeout`. The last tool result records the specific
+startup, execution or drain timeout. Expiry of the whole task takes
+precedence and returns 124 with reason `task_deadline`. A cleanup failure
+still blocks patch publication and returns 1.
 
 ## Controlled networking
 
@@ -289,7 +331,8 @@ git apply --stat "$owner/demo/result/changes.patch"
 - `result/changes.patch` is a proposed Git text patch. It can be empty.
   Modifications and deletions are relative to the imported bytes. New files
   must be under an explicitly selected directory. Excluded output, binary
-  edits and oversized patches fail export. There is no metadata or mode
+  edits, file/directory type changes and oversized patches fail export.
+  There is no metadata or mode
   editing. A partial result from an unanswered task is unverified.
 
 The owner should rely only on a published `result/`. The host stages the
@@ -301,6 +344,11 @@ candidate. An uncatchable crash can leave temporary state for an operator
 to inspect. The host does not resume a task or automatically apply changes.
 
 ### Recover a retained private volume
+
+An independent watchdog interrupts a stalled FUSE server when setup times
+out or five seconds after task cancellation. Final workspace checks and
+usage sampling each have a five-second limit. The host skips sampling on
+cancellation or failed cleanup. A forced stop always blocks publication.
 
 The host allows five seconds for unmount and process exit. After a forced
 stop it allows two more seconds to confirm exit and remove the empty
@@ -366,14 +414,24 @@ the disposable fixture. `TestNewCopiesSpec` must fail on the seeded version.
 The candidate must pass the pristine suite with `go test -count=1` and a
 fresh cache. The verdict covers only this package and revision.
 
-The harness writes a separate `evidence.json` with changed paths, counts,
-limits, meter and timings. Read three fields separately.
+The harness inherits the task's command timeout unless you pass
+`--shell-timeout`. Its separate `evidence.json` records the override or
+`null` when omitted, along with changed paths, counts, meter and timings.
+Read three fields separately.
 
 | Field | Meaning |
 | --- | --- |
 | `repair.answered` | The agent returned a final answer. |
 | `repair.self_test_observed` | A matching success marker appeared in the agent's tool output. |
 | `independent_verdict` | The fresh read-only check `passed` or `failed`. It is `not_run` before verification and `inconclusive` if verification could not finish. |
+
+A Go package summary ending in `[no tests to run]` does not count as a
+successful self-test. The independent Go check still requires an explicit
+pass for `TestNewCopiesSpec`. For Shell, any wrong result, nonzero exit
+or output on stderr fails the candidate. Every completed command must
+report a finished workload, a confirmed guest exit and an integer exit
+code consistent with its outcome. A timeout, missing exit evidence or a
+contradiction leaves the independent verdict `inconclusive`.
 
 Live trials record `repair.test_markers` by one-based attempt. A single
 script may print both failure and success markers. Its exit status and the
@@ -382,6 +440,13 @@ markers leave the independent verdict intact. Scripted trials also require
 the fixed failing and passing attempts in order. The harness preserves
 the independent result if this separate assertion fails. It leaves the
 original private task report unchanged.
+
+The verifier checks the complete ordered audit, including the separate
+read-only Go qualification recorded in `qualification.json`. Every
+qualification must finish cleanup before the main task starts executing.
+Unexpected model, tool or network events fail verification. A recoverable
+command timeout requires a matching runtime reason and terminal cleanup
+sequence before the agent can retry.
 
 Live trials require explicit consent to use the selected provider and
 account. Add `--live --auth api-key --model "$MODEL"` or

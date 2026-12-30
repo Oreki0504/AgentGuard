@@ -609,8 +609,8 @@ The WorkloadSpec builder must preserve these mandatory properties.
 The Runtime enforces the baseline in code (`internal/runtime/baseline.go`):
 
 - **Host minimum.** `runtime.New` measures the host before initializing
-  anything and refuses to start below 4 GB effective memory (checked as
-  3.5 GiB), 1 vCPU and 512 PIDs. Effective values follow cgroup v2 limits
+  anything and requires 1.75 GiB of effective memory (nominal 2 GB),
+  1 vCPU and 128 PIDs. Effective values follow cgroup v2 limits
   from the delegated root up to the mount (`memory.max`, `cpu.max`,
   `cpuset.cpus.effective`, CPU affinity, `pids.max`), bounded by MemTotal,
   `pid_max` and `threads-max`.
@@ -618,12 +618,23 @@ The Runtime enforces the baseline in code (`internal/runtime/baseline.go`):
   (processes plus threads) and CPU limit within the configured ceilings:
   `max_timeout` (default 1h, configurable up to 24h), `max_memory` (default
   `min(4 GiB, effective memory - host_reserve)`), `max_tasks` (16-1024),
-  `max_cpu` (effective CPUs). Ceilings the host cannot honor are errors and
-  are never silently lowered.
-- **Admission.** Startup depends only on static capacity. Current headroom
-  (MemAvailable, `memory.current`, `pids.current`; swap not counted) only
-  decides whether a new run is admitted: it is rejected while free memory is
-  below `min_free_memory` (default 512 MiB) or too few PIDs remain.
+  `max_cpu` (effective CPUs). The default `host_reserve` is one quarter of
+  effective memory, clamped to 512 MiB through 1 GiB. Ceilings the host
+  cannot honor are errors.
+- **Admission.** Runtime construction checks static capacity. Each new Workload
+  uses the smaller of host and cgroup headroom, excluding swap. The default
+  `min_free_memory` is one eighth of effective memory, clamped to 256–512 MiB.
+  The Runtime subtracts that floor from the available memory, rounds down
+  to whole pages and compares the result with the requested cap. Exact
+  requests must fit. An adaptive request can shrink to its declared lower
+  bound. Only the launch copy changes, preserving the original request.
+  Admission fails before cgroup creation if the lower bound cannot fit or
+  fewer than 16 PIDs remain.
+  Native tasks also sample headroom after the metadata walk and before
+  reading file contents. That check accounts for the unique logical bytes
+  about to be allocated for the snapshot. Go qualification and project
+  commands sample headroom again with the snapshot already in memory.
+  They do not deduct its size twice.
   PID headroom also accounts for `threads-max`, recyclable IDs below
   `pid_max` and the soft `RLIMIT_NPROC` for the real UID. Near exhaustion,
   the probe counts visible thread IDs or real-UID threads in procfs.

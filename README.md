@@ -298,15 +298,19 @@ plus the workloads it runs.
 
 | | Minimum | Recommended |
 |---|---|---|
-| Memory | 4 GB | 8 GB or more |
+| Memory | 2 GB (1.75 GiB effective) | 4 GB or more |
 | CPU | 1 vCPU | 2 vCPU or more |
+| PID capacity | 128 processes and threads | Allow room for concurrent tasks |
 | Kernel | Linux with cgroup v2 (unified hierarchy) and AppArmor | Ubuntu 26.04 LTS |
 
 Requirements are measured as *effective* resources, including cgroup memory
 limits, CPU quota and affinity, and PID limits, not just `/proc/meminfo` and
-`nproc`. `agentguard run` refuses to start below the minimum (exit code 69);
-`agentguard version` and `agentguard doctor` always work. Run
-`agentguard doctor` to see what AgentGuard measured and why.
+`nproc`. The `run` and `task` commands refuse to start below the minimum
+(exit code 69). Use `agentguard doctor` to inspect the effective limits
+and the current memory budget for `run`, Shell and Go. The displayed
+budgets precede project selection. Tasks check headroom before reading
+file contents and again at each launch. Temporary pressure can leave one
+profile available while another cannot run.
 
 For sandbox runs, set `AGENTGUARD_CGROUP_ROOT` or pass `--cgroup-root` with
 a delegated cgroup v2 directory. The read-only `doctor` command checks
@@ -359,7 +363,7 @@ mount a read-only toolchain, task-private cache and executable build tmpfs.
 
 ```sh
 agentguard version          # never inspects the host
-agentguard doctor [--json]  # read-only readiness report; exit 1 if run would fail
+agentguard doctor [--json]  # exit 1 for failed static checks, warn on live pressure
 ```
 
 Given an already configured delegated `AGENTGUARD_CGROUP_ROOT`, every run is
@@ -391,33 +395,30 @@ bin/agentguard run --timeout 30s --memory 512MiB --tasks 64 --cpu 0.5 \
 
 ## Configuring limits
 
-AgentGuard enforces limits on every run (one `agentguard run` = one workload).
-You can tune them in a JSON config file. AgentGuard looks for it in this order:
+AgentGuard enforces host limits on `agentguard run` and on each workload
+in `agentguard task`, including Go qualification. The [native profiles](docs/NATIVE_AGENT.md#limits-and-cancellation)
+apply per-profile ceilings and a one-hour upper bound for a command.
+If `limits.max_timeout` allows a longer `defaults.timeout`, `doctor`
+flags the affected native profiles. Use `--shell-timeout` to give a
+task a shorter command timeout.
+To adjust the host policy, supply a JSON configuration file. AgentGuard
+looks for it in this order.
 
 1. `--config PATH`
 2. `$AGENTGUARD_CONFIG`
 3. `~/.config/agentguard/config.json` (or `$XDG_CONFIG_HOME/agentguard/config.json`)
 
-If no file is found, the built-in defaults below are used. A complete example
-is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
+The built-in defaults adapt to the host without a configuration file.
+The [example](contrib/agentguard.example.json) leaves resource settings
+unset to preserve this behavior even on a single-core host.
 
 ```json
 {
   "limits": {
-    "max_timeout": "1h",
-    "max_memory": "4GiB",
-    "host_reserve": "1GiB",
-    "max_tasks": 1024,
-    "max_cpu": 2
+    "max_timeout": "1h"
   },
   "defaults": {
-    "timeout": "10m",
-    "memory": "1GiB",
-    "tasks": 256,
-    "cpu": 1
-  },
-  "admission": {
-    "min_free_memory": "512MiB"
+    "timeout": "10m"
   },
   "lifecycle": {
     "on_guest_exit": "wait",
@@ -432,16 +433,16 @@ is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
 |---|---|---|
 | `max_timeout` | `1h` | Longest duration a single command may request. The host can raise this up to `24h`. |
 | `max_memory` | `4GiB`, capped at effective memory minus `host_reserve` | Most memory a run may request. |
-| `host_reserve` | `1GiB` | Memory kept free for your agent and the OS. Minimum `512MiB`. |
-| `max_tasks` | `1024` | Most tasks a run may have at once. A task is a process **or a thread** (cgroup `pids.max`). Range `16`-`1024`. |
+| `host_reserve` | 25% of effective memory, bounded to `512MiB`–`1GiB` | Subtracted when sizing the per-run ceiling. Minimum `512MiB`. |
+| `max_tasks` | Effective PID capacity, capped at `1024` | Most tasks a run may have at once. A task is a process **or a thread** (cgroup `pids.max`). Range `16`–`1024`. |
 | `max_cpu` | all available CPUs | Most CPU cores a run may use. Fractions such as `1.5` are allowed. |
 
 ### `defaults`: what a run gets when it doesn't ask
 
 | Key | Default | Meaning |
 |---|---|---|
-| `timeout` | `10m` | Used when `run` has no `--timeout`. A lower `max_timeout` caps the built-in default. |
-| `memory` | `1GiB` | Used when `run` has no `--memory`. |
+| `timeout` | `10m` | Used when `run` has no `--timeout` or `task` has no `--shell-timeout`. A lower `max_timeout` caps the built-in default. |
+| `memory` | Up to `1GiB` | The built-in target can shrink to `64MiB`. A configured value or `--memory` requests an exact limit. |
 | `tasks` | `256` | Used when `run` has no `--tasks`. |
 | `cpu` | `1` | Used when `run` has no `--cpu`. |
 
@@ -449,7 +450,24 @@ is in [`contrib/agentguard.example.json`](contrib/agentguard.example.json).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_free_memory` | `512MiB` | New runs are rejected while less than this much memory is currently available (swap not counted). Runs already in progress are not affected. Minimum `64MiB`. |
+| `min_free_memory` | 12.5% of effective memory, bounded to `256MiB`–`512MiB` | Headroom that must remain after accounting for a new run's limit. Minimum `256MiB`. Swap is excluded. |
+
+AgentGuard compares the host ceiling with the current available memory
+minus `min_free_memory`. The smaller budget applies. Resource checks
+never resize running workloads. Exact memory requests that do not fit are
+rejected before the workload cgroup is created.
+
+Before reading project files, `task` checks that available memory can fit
+the selected file bytes, the profile minimum (128 MiB for Shell or 512 MiB
+for Go) and `min_free_memory`. Overlapping selections count once.
+
+For example, on a host with 2 GiB effective memory, the default reserve
+is 512 MiB and the free-memory floor is 256 MiB. A 128 MiB Go import needs
+at least 896 MiB available. If 1 GiB is available at launch, a new Go
+command can use up to 768 MiB. If only 300 MiB is
+available, even a default Shell command is refused. Measurements are
+snapshots. Use a limit on the delegated cgroup to bound aggregate usage
+when running concurrent tasks.
 
 ### `lifecycle`: what happens after the main command exits
 
@@ -470,8 +488,8 @@ startup. Waiting for background processes never extends it.
 - CPU values are rounded to the nearest millicore. Positive values that
   round to zero or overflow the integer range are rejected.
 - Missing keys use the default. Unknown keys and negative values are errors.
-- Limits cannot be disabled, and the minimum host requirements (4 GB memory,
-  1 vCPU) cannot be lowered.
+- Limits cannot be disabled. The minimum host requirements (1.75 GiB
+  effective memory, 1 vCPU and 128 PIDs) cannot be lowered.
 - Limits can only be changed in this file, not with command-line flags.
 - The config file must be owned by you (or root), must not be writable by
   others, must not be a symbolic link, and must not be inside a directory
