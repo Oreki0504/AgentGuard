@@ -8,9 +8,11 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Oreki0504/AgentGuard/internal/project"
 	agruntime "github.com/Oreki0504/AgentGuard/internal/runtime"
+	"github.com/Oreki0504/AgentGuard/internal/toolgateway"
 )
 
 func TestPrivateVolumes(t *testing.T) {
@@ -47,6 +49,12 @@ func TestPrivateVolumes(t *testing.T) {
 		}
 		absent(t, v.dir)
 	})
+	for _, stage := range []string{"setup", "task", "drain", "usage"} {
+		t.Run("stalled_"+stage, func(t *testing.T) {
+			t.Parallel()
+			testStalledVolume(t, bin, stage)
+		})
+	}
 	for _, limits := range []struct {
 		name          string
 		size, entries int
@@ -100,6 +108,65 @@ func TestPrivateVolumes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Stop the actual foreground server before a synchronous filesystem call.
+// The normal Close path is unreachable until that call returns.
+func testStalledVolume(t *testing.T, bin, stage string) {
+	c := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &fakeSession{t: t, output: c.Output}
+	var v *volume
+	r, err := run(ctx, c, func(ctx context.Context, b binding) (*session, error) {
+		s, err := f.bind(ctx, b)
+		if err != nil {
+			return nil, err
+		}
+		v, err = openVolume(ctx, bin, 8<<20, 1024)
+		if err != nil {
+			return nil, err
+		}
+		if err := v.process.Signal(syscall.SIGSTOP); err != nil {
+			return nil, errors.Join(err, v.Close())
+		}
+		// Unstick the test even if the production watchdog regresses.
+		rescue := time.AfterFunc(2*volumeTimeout, func() { v.process.Kill() })
+		s.workspace = v
+		cleanup := s.cleanup
+		s.cleanup = func() error {
+			defer rescue.Stop()
+			return errors.Join(cleanup(), v.Close())
+		}
+		switch stage {
+		case "setup":
+			// Replay mount readiness on the stopped server, before any guest.
+			setup, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+			defer stop()
+			defer rescue.Stop()
+			err := v.waitMounted(setup)
+			if err == nil {
+				t.Error("stalled mount passed readiness")
+			}
+			return nil, errors.Join(err, errCleanup, v.Close())
+		case "task":
+			cancel()
+			v.usedBytes()
+		case "drain":
+			drain := s.drain
+			s.drain = func(cancel bool) (toolgateway.TaskOutput, error) {
+				v.usedBytes()
+				return drain(cancel)
+			}
+		}
+		return s, nil
+	})
+	if v == nil || !v.interrupted.Load() || !errors.Is(err, errCleanup) || (stage != "setup" && !f.cleaned) ||
+		r.Reason != "cleanup_failed" || r.CanPublish() || r.WorkspaceUsed != nil {
+		t.Fatal("stalled filesystem was not interrupted safely", r.Reason, err)
+	}
+	absent(t, v.dir)
+	absent(t, filepath.Join(c.Output, "result/changes.patch"))
 }
 
 // Keep both dimensions at their ceilings on real storage. Each directory

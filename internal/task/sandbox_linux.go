@@ -16,11 +16,21 @@ import (
 )
 
 type session struct {
-	execute     func(context.Context, toolgateway.ShellRequest) toolgateway.ToolResult
-	drain       func(bool) (toolgateway.TaskOutput, error)
-	cleanup     func() error
-	usage       func() (*uint64, *uint64)
-	scriptLimit int
+	execute          func(context.Context, toolgateway.ShellRequest) toolgateway.ToolResult
+	drain            func(bool) (toolgateway.TaskOutput, error)
+	cleanup          func() error
+	workspace, cache *volume
+	scriptLimit      int
+}
+
+func (s *session) finish(cancel bool) (toolgateway.TaskOutput, error) {
+	defer boundVolumeIO(s.workspace, s.cache)()
+	return s.drain(cancel)
+}
+
+func (s *session) usage() (*uint64, *uint64) {
+	defer boundVolumeIO(s.workspace, s.cache)()
+	return s.workspace.usedBytes(), s.cache.usedBytes()
 }
 
 type binding struct {
@@ -110,7 +120,7 @@ func bindSandbox(ctx context.Context, b binding) (_ *session, err error) {
 	}
 	return &session{
 		scriptLimit: rule.ScriptLimit(), cleanup: cleanup,
-		usage: func() (*uint64, *uint64) { return ws.usedBytes(), cache.usedBytes() },
+		workspace: ws, cache: cache,
 		execute: func(c context.Context, req toolgateway.ShellRequest) toolgateway.ToolResult {
 			return g.ExecuteShell(c, bound, req)
 		},
@@ -148,7 +158,7 @@ func qualify(ctx context.Context, b binding, o *output) (time.Duration, error) {
 		return 0, err
 	}
 	res := s.execute(ctx, toolgateway.ShellRequest{Script: smokeScript})
-	out, drainErr := s.drain(ctx.Err() != nil)
+	out, drainErr := s.finish(ctx.Err() != nil)
 	if err := errors.Join(drainErr, s.cleanup()); err != nil {
 		return 0, errors.Join(errCleanup, err)
 	}

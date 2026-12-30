@@ -11,9 +11,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+const volumeTimeout = 5 * time.Second
 
 // The image (including all guest files) is discarded after unmount and Wait.
 type volume struct {
@@ -22,6 +25,49 @@ type volume struct {
 	done             chan struct{}
 	exit             error
 	mounted          bool
+	stopWatch        func()
+	interrupted      atomic.Bool
+}
+
+// A caller blocked in statfs, read or close cannot observe ctx.Done. Interrupt
+// the server independently so the kernel can release outstanding requests.
+// Join the callback before proceeding to unmount or releasing the image.
+func watchVolumes(ctx context.Context, grace time.Duration, volumes ...*volume) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	disarm := context.AfterFunc(ctx, func() {
+		defer close(done)
+		if grace > 0 {
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
+			}
+		}
+		for _, v := range volumes {
+			if v != nil && v.process != nil && v.process.Kill() == nil {
+				v.interrupted.Store(true)
+			}
+		}
+	})
+	return func() {
+		if !disarm() {
+			close(stop)
+			<-done
+		}
+	}
+}
+
+// Final workspace checks and accounting also need a bound when the task
+// still has a long time left on its deadline.
+func boundVolumeIO(volumes ...*volume) func() {
+	ctx, cancel := context.WithTimeout(context.Background(), volumeTimeout)
+	stop := watchVolumes(ctx, 0, volumes...)
+	return func() {
+		stop()
+		cancel()
+	}
 }
 
 // Sample actual allocated blocks after the last Workload and before unmount.
@@ -83,12 +129,17 @@ func openVolume(ctx context.Context, fuse string, size, inodes int) (_ *volume, 
 	if err = v.start(setup, fuse); err != nil {
 		return nil, err
 	}
+	if err = setup.Err(); err != nil {
+		return nil, err
+	}
+	// Give ordinary cancellation time to drain the guest before interrupting
+	// a stalled mount. Normal close takes over with its own deadline.
+	v.stopWatch = watchVolumes(ctx, volumeTimeout, v)
 	return v, nil
 }
 
 func (v *volume) start(setup context.Context, fuse string) error {
 	// The creating thread stays alive until Wait so PDEATHSIG remains meaningful.
-	// An expired task must not interrupt the volume before guest cleanup.
 	cmd := utility(context.Background(), fuse, v.image, v.path, "-f", "-o", "no_default_opts,rw,nodev,nosuid,noexec,default_permissions,auto_unmount,attr_timeout=0,entry_timeout=0,negative_timeout=0")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	v.done = make(chan struct{})
@@ -108,6 +159,12 @@ func (v *volume) start(setup context.Context, fuse string) error {
 	if err := <-started; err != nil {
 		return fmt.Errorf("start private volume: %w", err)
 	}
+	return v.waitMounted(setup)
+}
+
+func (v *volume) waitMounted(setup context.Context) error {
+	stop := watchVolumes(setup, 0, v)
+	defer stop()
 	timer := time.NewTicker(20 * time.Millisecond)
 	defer timer.Stop()
 	for {
@@ -154,16 +211,20 @@ func checkRewrite(dir string) error {
 }
 
 func (v *volume) Close() error {
-	return v.close(5*time.Second, 2*time.Second)
+	return v.close(volumeTimeout, 2*time.Second)
 }
 
 func (v *volume) close(timeout, grace time.Duration) error {
 	if v == nil {
 		return nil
 	}
+	if v.stopWatch != nil {
+		v.stopWatch()
+	}
 	var err error
 	if v.mounted {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		stop := watchVolumes(ctx, 0, v)
 		err = utility(ctx, "/usr/bin/fusermount3", "-u", v.path).Run()
 		if err == nil {
 			select {
@@ -174,7 +235,11 @@ func (v *volume) close(timeout, grace time.Duration) error {
 		} else if ctx.Err() != nil {
 			err = errors.Join(err, ctx.Err())
 		}
+		stop()
 		cancel()
+	}
+	if v.interrupted.Load() {
+		err = errors.Join(err, fmt.Errorf("private volume stopped during I/O: %w", context.DeadlineExceeded))
 	}
 
 	// Wait and auto_unmount can both lag SIGKILL. Give them a fresh,

@@ -283,7 +283,7 @@ func (r *Report) perform(ctx context.Context, c Config, o *output, a taskAudit, 
 		return err
 	}
 	defer func() {
-		if s.usage != nil {
+		if s.workspace != nil && ctx.Err() == nil && !errors.Is(err, errCleanup) {
 			r.WorkspaceUsed, r.CacheUsed = s.usage()
 		}
 		start := time.Now()
@@ -295,7 +295,7 @@ func (r *Report) perform(ctx context.Context, c Config, o *output, a taskAudit, 
 		r.CleanupTime = time.Since(start)
 	}()
 	err = r.drive(ctx, c, o, a, start, s, model)
-	out, drainErr := s.drain(!r.CanPublish() || ctx.Err() != nil)
+	out, drainErr := s.finish(!r.CanPublish() || ctx.Err() != nil)
 	r.Attempts = out.Attempts
 	if drainErr != nil {
 		return errors.Join(err, errCleanup, drainErr)

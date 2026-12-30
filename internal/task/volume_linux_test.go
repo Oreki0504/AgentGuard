@@ -114,3 +114,38 @@ func TestVolumeTimeoutDisposesImageAndWithholdsPatch(t *testing.T) {
 	absent(t, v.dir)
 	absent(t, filepath.Join(c.Output, "result/changes.patch"))
 }
+
+func TestVolumeWatchStopsWithCaller(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		v := temporaryVolume(t)
+		cmd := exec.Command("/bin/sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		v.process, v.done = cmd.Process, make(chan struct{})
+		defer v.process.Kill()
+		go func() {
+			v.exit = cmd.Wait()
+			close(v.done)
+		}()
+		ctx, cancel := context.WithCancel(t.Context())
+		grace := time.Minute
+		if stalled {
+			grace = 10 * time.Millisecond
+		}
+		v.stopWatch = watchVolumes(ctx, grace, v, nil)
+		cancel()
+		if stalled {
+			select {
+			case <-v.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("watchdog blocked behind volume caller")
+			}
+		}
+		err := v.Close()
+		if stalled != v.interrupted.Load() || stalled != errors.Is(err, context.DeadlineExceeded) || !stalled && err != nil {
+			t.Fatalf("stalled=%v interrupted=%v err=%v", stalled, v.interrupted.Load(), err)
+		}
+		absent(t, v.dir)
+	}
+}
