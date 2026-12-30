@@ -36,6 +36,10 @@ type Sandbox struct {
 	Network                                string
 	Allow                                  []string
 	MaxShellCalls                          uint64
+	Host                                   agruntime.HostProbe
+	Baseline                               agruntime.Baseline
+	Admission                              agruntime.Admission
+	Lifecycle                              agruntime.Lifecycle
 }
 
 type Config struct {
@@ -76,6 +80,12 @@ type Report struct {
 	Duration      time.Duration            `json:"duration_ns"`
 }
 
+// Import and Go qualification can be rejected before any project tool call.
+func (r Report) AdmissionRejected(err error) bool {
+	return r.Status == agent.Failed && (r.Reason == agruntime.ReasonRejectedAdmission || errors.Is(err, errQualificationAdmission) ||
+		r.LastTool != nil && r.LastTool.Reason == agruntime.ReasonRejectedAdmission)
+}
+
 func (r *Report) fail(reason string) {
 	r.Status, r.Reason = agent.Failed, reason
 	r.Candidate, r.Partial = "", false
@@ -97,9 +107,54 @@ func overlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
+// ProfileResources bounds built-in targets by the operator's ceilings. The
+// same policy is used by doctor, qualification and the project workspace.
+func ProfileResources(profile string, b agruntime.Baseline) (workload.ResourceSpec, error) {
+	r := workload.ResourceSpec{MemoryBytes: 128 << 20, MaxTasks: 128, CPUMilliCores: 500}
+	if profile == Go {
+		r = workload.ResourceSpec{MemoryBytes: 2 << 30, MinMemoryBytes: 512 << 20, MaxTasks: 256, CPUMilliCores: 2000}
+	} else if profile != Shell {
+		return workload.ResourceSpec{}, errors.New("unknown profile")
+	}
+	if b.MaxMemoryBytes != 0 && r.MemoryBytes > b.MaxMemoryBytes {
+		if r.MinMemoryBytes == 0 || b.MaxMemoryBytes < r.MinMemoryBytes {
+			return workload.ResourceSpec{}, fmt.Errorf("%s profile exceeds limits.max_memory", profile)
+		}
+		r.MemoryBytes = b.MaxMemoryBytes
+	}
+	if b.MaxTasks != 0 {
+		r.MaxTasks = min(r.MaxTasks, b.MaxTasks)
+	}
+	if b.MaxCPUMilliCores != 0 {
+		r.CPUMilliCores = min(r.CPUMilliCores, b.MaxCPUMilliCores)
+	}
+	return r, nil
+}
+
+func (s Sandbox) maxShellTimeout() time.Duration {
+	if s.Baseline.MaxTimeout == 0 {
+		return agruntime.DefaultMaxTimeout
+	}
+	return min(agruntime.DefaultMaxTimeout, s.Baseline.MaxTimeout)
+}
+
+// ValidateLimits rejects an incompatible profile before credentials or
+// private storage are opened. Runtime still checks effective host capacity
+// and admission for each workload, including the Go qualification.
+func (s Sandbox) ValidateLimits() error {
+	if _, err := agruntime.ResolveMaxTimeout(s.Baseline.MaxTimeout); err != nil {
+		return err
+	}
+	if s.ShellTimeout < 0 || s.ShellTimeout > s.maxShellTimeout() {
+		return fmt.Errorf("default shell timeout must not exceed %s", s.maxShellTimeout())
+	}
+	_, err := ProfileResources(s.Profile, s.Baseline)
+	return err
+}
+
 func (c Config) validate() error {
-	if c.ShellTimeout < 0 || c.ShellTimeout > agruntime.DefaultMaxTimeout {
-		return errors.New("invalid default shell timeout")
+	if err := c.ValidateLimits(); err != nil {
+		return err
 	}
 	if c.StartupTimeout < 0 || c.StartupTimeout > linux.MaxStartupTimeout {
 		return errors.New("invalid workload startup timeout")
@@ -157,6 +212,9 @@ func run(parent context.Context, c Config, bind binder) (Report, error) {
 	start := time.Now()
 	if c.Network == "" {
 		c.Network = "disabled"
+	}
+	if c.ShellTimeout == 0 {
+		c.ShellTimeout = min(agruntime.DefaultTimeout, c.maxShellTimeout())
 	}
 	r := Report{
 		TaskID: "task-" + rand.Text(), SubjectID: fmt.Sprintf("uid-%d", os.Geteuid()),
@@ -241,9 +299,14 @@ func (r *Report) perform(ctx context.Context, c Config, o *output, a taskAudit, 
 	if c.Profile == Go {
 		read = project.Import
 	}
-	snap, err := read(ctx, c.Project, c.Selections)
+	snap, err := read(ctx, c.Project, c.Selections, c.admitImport)
 	if err != nil {
-		r.fail("import_rejected")
+		var rejected *agruntime.RejectedError
+		if errors.As(err, &rejected) {
+			r.fail(rejected.Reason)
+		} else {
+			r.fail("import_rejected")
+		}
 		return err
 	}
 	if err := writeJSON(o.dir, "manifest.json", snap.Manifest()); err != nil {
@@ -341,11 +404,7 @@ func (r *Report) drive(ctx context.Context, c Config, o *output, a taskAudit, st
 		return v
 	}
 	if model != nil {
-		timeout := c.ShellTimeout
-		if timeout == 0 {
-			timeout = agruntime.DefaultTimeout
-		}
-		info := fmt.Sprintf("Workspace access: %s. Script limit: %d bytes. Default command timeout: %s. Workload networking is %s.", r.Access, s.scriptLimit, timeout, c.Network)
+		info := fmt.Sprintf("Workspace access: %s. Script limit: %d bytes. Default command timeout: %s. Maximum command timeout: %s. Workload networking is %s.", r.Access, s.scriptLimit, c.ShellTimeout, c.maxShellTimeout(), c.Network)
 		if c.Network == "controlled" {
 			info += " Only proxy-aware clients can reach the approved destinations: " + strings.Join(c.Allow, ", ") + "."
 		}

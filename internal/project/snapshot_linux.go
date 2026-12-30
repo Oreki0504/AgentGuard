@@ -88,16 +88,17 @@ var errChanged = errors.New("project entry changed")
 
 // Import reads each selected file once, even for overlapping selections.
 // Required parent directories count toward the entry limit. Only an explicit
-// directory selection authorizes new files below it.
-func Import(ctx context.Context, root string, selections []string) (*Snapshot, error) {
-	return importFiles(ctx, root, selections, limits{MaxImportBytes, MaxImportEntries})
+// directory selection authorizes new files below it. If supplied, admit checks
+// the unique logical byte count before reading any file contents.
+func Import(ctx context.Context, root string, selections []string, admit func(int64) error) (*Snapshot, error) {
+	return importFiles(ctx, root, selections, limits{MaxImportBytes, MaxImportEntries}, admit)
 }
 
-func ImportShell(ctx context.Context, root string, selections []string) (*Snapshot, error) {
-	return importFiles(ctx, root, selections, limits{ShellImportBytes, ShellImportEntries})
+func ImportShell(ctx context.Context, root string, selections []string, admit func(int64) error) (*Snapshot, error) {
+	return importFiles(ctx, root, selections, limits{ShellImportBytes, ShellImportEntries}, admit)
 }
 
-func importFiles(ctx context.Context, root string, selections []string, limit limits) (*Snapshot, error) {
+func importFiles(ctx context.Context, root string, selections []string, limit limits, admit func(int64) error) (*Snapshot, error) {
 	if len(selections) == 0 || len(selections) > limit.entries {
 		return nil, errors.New("invalid project selection count")
 	}
@@ -125,6 +126,14 @@ func importFiles(ctx context.Context, root string, selections []string, limit li
 			}
 			if t.entries[name].IsDir() {
 				s.dirs[name] = true
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if admit != nil {
+			if err := admit(t.bytes); err != nil {
+				return err
 			}
 		}
 		m := &s.manifest

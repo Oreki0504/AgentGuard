@@ -18,9 +18,30 @@ import (
 
 	"github.com/Oreki0504/AgentGuard/internal/agent"
 	"github.com/Oreki0504/AgentGuard/internal/audit"
+	"github.com/Oreki0504/AgentGuard/internal/hostcheck"
 	"github.com/Oreki0504/AgentGuard/internal/project"
+	agruntime "github.com/Oreki0504/AgentGuard/internal/runtime"
 	"github.com/Oreki0504/AgentGuard/internal/toolgateway"
+	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
+
+func TestAdmissionRejected(t *testing.T) {
+	var r Report
+	r.fail("qualification_failed")
+	if !r.AdmissionRejected(fmt.Errorf("probe: %w", errQualificationAdmission)) ||
+		r.AdmissionRejected(errors.New("compiler failed")) {
+		t.Fatal("must distinguish resource rejection from compiler failure before any project call")
+	}
+	r.fail("script_failed")
+	r.LastTool = &toolgateway.ToolResult{Reason: agruntime.ReasonRejectedAdmission}
+	if !r.AdmissionRejected(nil) {
+		t.Fatal("missing project admission rejection")
+	}
+	r.Status = agent.Completed
+	if r.AdmissionRejected(nil) {
+		t.Fatal("a completed task must not produce a resource failure hint")
+	}
+}
 
 func owner(t *testing.T) string {
 	d := t.TempDir()
@@ -30,12 +51,47 @@ func owner(t *testing.T) string {
 	return d
 }
 
+type fixtureHost struct{ available int64 }
+
+func (fixtureHost) Capacity(string) (hostcheck.Capacity, error) {
+	return hostcheck.Capacity{MemoryBytes: hostcheck.Limit{Value: 2 << 30},
+		CPUs: hostcheck.Limit{Value: 1}, PIDs: hostcheck.Limit{Value: 128}}, nil
+}
+
+func (h fixtureHost) Availability(string) (hostcheck.Availability, error) {
+	return hostcheck.Availability{MemoryBytes: hostcheck.Limit{Value: float64(h.available)},
+		PIDs: hostcheck.Limit{Value: 128}}, nil
+}
+
 func fixture(t *testing.T) Config {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "note"), []byte("before\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return Config{Sandbox: Sandbox{Profile: Shell}, Project: dir, Selections: []string{"note"}, Timeout: time.Minute, Output: filepath.Join(owner(t), "out"), Scripts: []string{"first", "second"}}
+	s := Sandbox{Profile: Shell, CgroupRoot: "/sys/fs/cgroup/test", Host: fixtureHost{1 << 30}}
+	return Config{Sandbox: s, Project: dir, Selections: []string{"note"}, Timeout: time.Minute, Output: filepath.Join(owner(t), "out"), Scripts: []string{"first", "second"}}
+}
+
+func TestImportUsesActualSizeAndProfileMinimum(t *testing.T) {
+	for _, tc := range []struct {
+		profile string
+		minimum int64
+	}{{Shell, 128 << 20}, {Go, 512 << 20}} {
+		s := fixture(t).Sandbox
+		s.Profile = tc.profile
+		for _, floor := range []int64{256 << 20, 512 << 20} {
+			s.Admission.MinFreeMemoryBytes = floor
+			s.Host = fixtureHost{floor + tc.minimum + 7}
+			if err := s.admitImport(7); err != nil {
+				t.Fatalf("%s at exact limit: %v", tc.profile, err)
+			}
+			var rejected *agruntime.RejectedError
+			if err := s.admitImport(8); !errors.As(err, &rejected) || rejected.Detail != "available_memory" ||
+				!strings.Contains(err.Error(), "short by 1 B") {
+				t.Fatalf("%s one byte short: %v", tc.profile, err)
+			}
+		}
+	}
 }
 
 func read(t *testing.T, dir, file string) string {
@@ -126,6 +182,49 @@ func (f *fakeSession) bind(ctx context.Context, b binding) (*session, error) {
 		}
 		return nil
 	}}, nil
+}
+
+func TestNativeProfileCeilings(t *testing.T) {
+	low := agruntime.Baseline{MaxMemoryBytes: 1 << 30, MaxCPUMilliCores: 1000, MaxTasks: 128}
+	high := agruntime.Baseline{MaxMemoryBytes: 4 << 30, MaxCPUMilliCores: 4000, MaxTasks: 1024}
+	tight := agruntime.Baseline{MaxMemoryBytes: 512 << 20, MaxCPUMilliCores: 400, MaxTasks: 64}
+	for _, tc := range []struct {
+		profile string
+		limits  agruntime.Baseline
+		want    workload.ResourceSpec
+	}{
+		{Shell, low, workload.ResourceSpec{MemoryBytes: 128 << 20, MaxTasks: 128, CPUMilliCores: 500}},
+		{Shell, tight, workload.ResourceSpec{MemoryBytes: 128 << 20, MaxTasks: 64, CPUMilliCores: 400}},
+		{Go, high, workload.ResourceSpec{MemoryBytes: 2 << 30, MinMemoryBytes: 512 << 20, MaxTasks: 256, CPUMilliCores: 2000}},
+		{Go, low, workload.ResourceSpec{MemoryBytes: 1 << 30, MinMemoryBytes: 512 << 20, MaxTasks: 128, CPUMilliCores: 1000}},
+		{Go, tight, workload.ResourceSpec{MemoryBytes: 512 << 20, MinMemoryBytes: 512 << 20, MaxTasks: 64, CPUMilliCores: 400}},
+	} {
+		r, err := ProfileResources(tc.profile, tc.limits)
+		if err != nil || r != tc.want {
+			t.Errorf("%s limits %+v: got %+v, %v", tc.profile, tc.limits, r, err)
+		}
+	}
+}
+
+func TestNativeCommandCeiling(t *testing.T) {
+	for _, limit := range []time.Duration{0, 2 * time.Minute, 2 * time.Hour} {
+		c := fixture(t)
+		c.Baseline.MaxTimeout = limit
+		f := &fakeSession{t: t, output: c.Output}
+		_, err := run(t.Context(), c, func(ctx context.Context, b binding) (*session, error) {
+			want := time.Hour
+			if limit != 0 {
+				want = min(want, limit)
+			}
+			if b.task.maxShellTimeout() != want || b.task.ShellTimeout != min(10*time.Minute, want) {
+				t.Fatalf("incorrect native timeout policy: %+v", b.task)
+			}
+			return f.bind(ctx, b)
+		})
+		if err != nil || !f.cleaned {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestScriptTimeoutStopsSequence(t *testing.T) {
@@ -248,7 +347,7 @@ func TestTaskWithScriptedProvider(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
 				data, _ := io.ReadAll(r.Body)
-				if !strings.Contains(string(data), "Default command timeout: 43s.") {
+				if !strings.Contains(string(data), "Default command timeout: 43s. Maximum command timeout: 1m15s.") {
 					t.Error("missing host command timeout")
 				}
 				if strings.Contains(string(data), "credential_marker") || strings.Contains(string(data), c.Project) || r.Header.Get("Authorization") != "Bearer credential_marker" {
@@ -267,6 +366,7 @@ func TestTaskWithScriptedProvider(t *testing.T) {
 			defer srv.Close()
 			c.Scripts = nil
 			c.ShellTimeout = 43 * time.Second
+			c.Baseline.MaxTimeout = 75 * time.Second
 			c.Model, c.Endpoint, c.Goal, c.MaxTurns = "trial", srv.URL+"/responses", "private_goal", 2
 			c.Credential = func(context.Context) (string, error) { return "credential_marker", nil }
 			f := &fakeSession{t: t, output: c.Output}
@@ -333,7 +433,7 @@ func TestAmbiguousTurnCannotReachShell(t *testing.T) {
 }
 
 func TestRejectedTaskNeverAsksForCredential(t *testing.T) {
-	for _, fault := range []string{"selection", "shell_bytes", "overlap", "storage", "go_release", "symlink"} {
+	for _, fault := range []string{"selection", "shell_bytes", "pressure", "overlap", "storage", "go_release", "symlink"} {
 		t.Run(fault, func(t *testing.T) {
 			c := fixture(t)
 			c.Scripts = nil
@@ -345,6 +445,8 @@ func TestRejectedTaskNeverAsksForCredential(t *testing.T) {
 			switch fault {
 			case "selection":
 				c.Selections = []string{".git"}
+			case "pressure":
+				c.Host = fixtureHost{384 << 20} // Room for the command alone.
 			case "overlap":
 				c.Output = filepath.Join(c.Project, "out")
 			case "shell_bytes":
@@ -368,6 +470,12 @@ func TestRejectedTaskNeverAsksForCredential(t *testing.T) {
 			})
 			if err == nil || r.Meter.Turns != 0 || r.CanPublish() {
 				t.Fatal(r, err)
+			}
+			if fault == "pressure" {
+				if !r.AdmissionRejected(err) || r.Attempts != 0 || r.LastTool != nil || r.Cleanup != "not_started" {
+					t.Fatal(r, err)
+				}
+				absent(t, filepath.Join(c.Output, "manifest.json"))
 			}
 			absent(t, filepath.Join(c.Output, "result/changes.patch"))
 		})

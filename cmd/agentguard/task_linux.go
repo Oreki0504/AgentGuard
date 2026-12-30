@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/Oreki0504/AgentGuard/internal/agent"
+	"github.com/Oreki0504/AgentGuard/internal/config"
 	"github.com/Oreki0504/AgentGuard/internal/credential"
+	"github.com/Oreki0504/AgentGuard/internal/hostcheck"
 	"github.com/Oreki0504/AgentGuard/internal/modelgateway"
 	agruntime "github.com/Oreki0504/AgentGuard/internal/runtime"
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
@@ -144,10 +146,22 @@ func bindCredential(ctx context.Context, c *task.Config, mode string, getenv fun
 	return nil
 }
 
+func configureTask(s *task.Sandbox, f config.File, explicitTimeout bool) error {
+	timeout, err := resolveRunTimeout(f, explicitTimeout, s.ShellTimeout)
+	if err != nil {
+		return err
+	}
+	settings := runtimeSettings(f)
+	s.Baseline, s.Admission, s.Lifecycle = settings.Baseline, settings.Admission, settings.Lifecycle
+	s.ShellTimeout = timeout
+	return s.ValidateLimits()
+}
+
 func cmdTask(args []string, d deps) int {
 	var c task.Config
 	f := flag.NewFlagSet("task", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
+	configPath := f.String("config", "", "configuration file (default $AGENTGUARD_CONFIG, then ~/.config/agentguard/config.json)")
 	f.StringVar(&c.Project, "project", "", "project root")
 	f.Func("input", "selected relative file or subdirectory (repeatable)", appendValue(&c.Selections))
 	f.StringVar(&c.Output, "output", "", "new private output directory outside the project")
@@ -162,7 +176,7 @@ func cmdTask(args []string, d deps) int {
 	f.Func("allow-host", "controlled proxy destination as hostname:port (repeatable)", appendValue(&c.Allow))
 	f.DurationVar(&c.Timeout, "deadline", 30*time.Minute, "finite task duration, including setup and cleanup")
 	f.DurationVar(&c.StartupTimeout, "startup-timeout", linux.DefaultStartupTimeout, "per-Workload sandbox startup limit (up to 30s)")
-	f.DurationVar(&c.ShellTimeout, "shell-timeout", agruntime.DefaultTimeout, "default command duration (up to 1h, bounded by the task deadline)")
+	f.DurationVar(&c.ShellTimeout, "shell-timeout", agruntime.DefaultTimeout, "command duration (defaults.timeout or 10m, up to the smaller of limits.max_timeout and 1h)")
 	f.Uint64Var(&c.MaxShellCalls, "max-shell-calls", 0, "optional admitted script limit")
 	f.Func("script", "run one host-specified script in a sandbox without a model (repeatable)", appendValue(&c.Scripts))
 	f.StringVar(&c.Goal, "goal", "", "user goal for the native agent")
@@ -211,18 +225,54 @@ func cmdTask(args []string, d deps) int {
 		fmt.Fprintln(d.stderr, missingCgroupRoot)
 		return exitUsage
 	}
+	loaded, err := config.Load(*configPath, d.getenv)
+	if err != nil {
+		fmt.Fprintln(d.stderr, err)
+		return exitUsage
+	}
+	var explicitTimeout, modelFlag bool
+	f.Visit(func(k *flag.Flag) {
+		switch k.Name {
+		case "shell-timeout":
+			explicitTimeout = true
+		case "auth", "max-turns", "goal", "model", "endpoint", "context-window":
+			modelFlag = true
+		}
+	})
+	if err := configureTask(&c.Sandbox, loaded.File, explicitTimeout); err != nil {
+		fmt.Fprintf(d.stderr, "agentguard: %v (settings from %s)\n", err, loaded.Source())
+		return exitUsage
+	}
+	// Reject an undersized host or invalid operator policy before binding
+	// credentials or importing any project data. Runtime rechecks on bind.
+	root, err := d.resolveCgroupRoot(c.CgroupRoot)
+	if err != nil {
+		fmt.Fprintln(d.stderr, err)
+		return exitUsage
+	}
+	c.CgroupRoot, c.Host = root, d.host
+	capacity, err := d.host.Capacity(root)
+	if err != nil {
+		fmt.Fprintln(d.stderr, err)
+		return exitUnavailable
+	}
+	settings, err := runtimeSettings(loaded.File).ResolveLimits(capacity)
+	if err == nil {
+		_, err = task.ProfileResources(c.Profile, settings.Baseline)
+	}
+	if err != nil {
+		fmt.Fprintf(d.stderr, "agentguard: %v (settings from %s)\n", err, loaded.Source())
+		var insufficient *hostcheck.InsufficientError
+		if errors.As(err, &insufficient) {
+			return exitUnavailable
+		}
+		return exitUsage
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 	if len(c.Scripts) > 0 {
-		modelFlag := false
-		f.Visit(func(k *flag.Flag) {
-			switch k.Name {
-			case "auth", "max-turns", "goal", "model", "endpoint", "context-window":
-				modelFlag = true
-			}
-		})
 		if modelFlag {
 			fmt.Fprintln(d.stderr, "script mode cannot use model options")
 			return exitUsage
@@ -242,6 +292,9 @@ func cmdTask(args []string, d deps) int {
 	fmt.Fprintf(d.stdout, "%s %s (%s), %d model requests, %d admitted scripts\n", report.TaskID, report.Status, report.Reason, report.Meter.Turns, report.Meter.ShellCalls)
 	if err != nil {
 		fmt.Fprintf(d.stderr, "agentguard task failed %q\n", err.Error())
+	}
+	if report.AdmissionRejected(err) {
+		fmt.Fprintln(d.stderr, "agentguard: insufficient or unverified host resources. Run 'agentguard doctor' to check available memory and PIDs.")
 	}
 	if report.Candidate != "" {
 		fmt.Fprintf(d.stdout, "Review the unverified result in %q\n", filepath.Join(c.Output, "result"))
