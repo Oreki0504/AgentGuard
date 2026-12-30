@@ -249,21 +249,10 @@ func cmdRun(args []string, d deps) int {
 		fmt.Fprintln(d.stderr, err)
 		return 1
 	}
-	rt, err := d.newRuntime(agruntime.Config{
-		CgroupRoot: root,
-		Host:       d.host,
-		Sandbox:    &agruntime.SandboxConfig{Launcher: *launcher, Files: files, Mounts: mounts, StartupTimeout: *startupTimeout},
-		Baseline: agruntime.Baseline{
-			MaxTimeout:       time.Duration(f.Limits.MaxTimeout),
-			MaxMemoryBytes:   int64(f.Limits.MaxMemory),
-			HostReserveBytes: int64(f.Limits.HostReserve),
-			MaxTasks:         f.Limits.MaxTasks,
-			MaxCPUMilliCores: f.Limits.MaxCPU.MilliCores(),
-		},
-		Admission: agruntime.Admission{MinFreeMemoryBytes: int64(f.Admission.MinFreeMemory)},
-		Lifecycle: agruntime.Lifecycle{OnGuestExit: f.Lifecycle.OnGuestExit,
-			TerminationGrace: time.Duration(f.Lifecycle.TerminationGrace)},
-	})
+	settings := runtimeSettings(f)
+	settings.CgroupRoot, settings.Host = root, d.host
+	settings.Sandbox = &agruntime.SandboxConfig{Launcher: *launcher, Files: files, Mounts: mounts, StartupTimeout: *startupTimeout}
+	rt, err := d.newRuntime(settings)
 	if err != nil {
 		var insufficient *hostcheck.InsufficientError
 		if errors.As(err, &insufficient) {
@@ -274,33 +263,18 @@ func cmdRun(args []string, d deps) int {
 		return 1
 	}
 
-	// Per-run values: flag, then defaults.* from the config, then built-in.
-	// A configured default above its limit is an error; a built-in default
-	// is capped at the limit.
-	b := rt.Baseline()
 	spec := workload.Spec{Timeout: runTimeout, Security: workload.SecuritySpec{Isolation: workload.IsolationRestricted}}
-	var errs []error
-	pickErr := func(err error) {
+	requested := workload.ResourceSpec{MaxTasks: *tasks, CPUMilliCores: cpu.MilliCores()}
+	if set["memory"] {
+		requested.MemoryBytes, err = config.ParseSize(*memory)
 		if err != nil {
-			errs = append(errs, err)
+			fmt.Fprintf(d.stderr, "agentguard: %v\n", err)
+			return exitUsage
 		}
 	}
-	var memoryFlag int64
-	if set["memory"] {
-		memoryFlag, err = config.ParseSize(*memory)
-		pickErr(err)
-	}
-	spec.Resources.MemoryBytes, err = pickInt64(set["memory"], memoryFlag, int64(f.Defaults.Memory), builtinMemory, b.MaxMemoryBytes, "memory")
-	pickErr(err)
-	taskCount, err := pickInt64(set["tasks"], int64(*tasks), int64(f.Defaults.Tasks), builtinTasks, int64(b.MaxTasks), "tasks")
-	pickErr(err)
-	spec.Resources.MaxTasks = int(taskCount)
-	cpuMilli, err := pickInt64(set["cpu"], int64(cpu.MilliCores()), int64(f.Defaults.CPU.MilliCores()),
-		int64(builtinCPU.MilliCores()), int64(b.MaxCPUMilliCores), "cpu")
-	pickErr(err)
-	spec.Resources.CPUMilliCores = int(cpuMilli)
-	if len(errs) > 0 {
-		fmt.Fprintf(d.stderr, "agentguard: %v (settings from %s)\n", errors.Join(errs...), loaded.Source())
+	spec.Resources, err = resolveRunResources(f, rt.Baseline(), set, requested)
+	if err != nil {
+		fmt.Fprintf(d.stderr, "agentguard: %v (settings from %s)\n", err, loaded.Source())
 		return exitUsage
 	}
 	spec.Command, spec.Args, spec.WorkingDir, spec.Env, spec.OnGuestExit = command[0], command[1:], *workingDir, env, *onGuestExit
@@ -330,6 +304,22 @@ func canonical(path string) (string, error) {
 	return abs, nil
 }
 
+// Keep doctor, run and every native task workload on the same host policy.
+func runtimeSettings(f config.File) agruntime.Config {
+	return agruntime.Config{
+		Baseline: agruntime.Baseline{
+			MaxTimeout:       time.Duration(f.Limits.MaxTimeout),
+			MaxMemoryBytes:   int64(f.Limits.MaxMemory),
+			HostReserveBytes: int64(f.Limits.HostReserve),
+			MaxTasks:         f.Limits.MaxTasks,
+			MaxCPUMilliCores: f.Limits.MaxCPU.MilliCores(),
+		},
+		Admission: agruntime.Admission{MinFreeMemoryBytes: int64(f.Admission.MinFreeMemory)},
+		Lifecycle: agruntime.Lifecycle{OnGuestExit: f.Lifecycle.OnGuestExit,
+			TerminationGrace: time.Duration(f.Lifecycle.TerminationGrace)},
+	}
+}
+
 // Apply the same limit before either execution path. Only the built-in
 // default can be shortened automatically when the host lowers its ceiling.
 func resolveRunTimeout(f config.File, explicit bool, requested time.Duration) (time.Duration, error) {
@@ -351,6 +341,23 @@ func resolveRunTimeout(f config.File, explicit bool, requested time.Duration) (t
 		return configured, nil
 	}
 	return min(agruntime.DefaultTimeout, limit), nil
+}
+
+// Flags take precedence over configured defaults. Only the built-in memory
+// target may shrink further when the runtime samples live headroom.
+func resolveRunResources(f config.File, b agruntime.Baseline, set map[string]bool, requested workload.ResourceSpec) (workload.ResourceSpec, error) {
+	memory, memErr := pickInt64(set["memory"], requested.MemoryBytes, int64(f.Defaults.Memory), builtinMemory, b.MaxMemoryBytes, "memory")
+	tasks, taskErr := pickInt64(set["tasks"], int64(requested.MaxTasks), int64(f.Defaults.Tasks), builtinTasks, int64(b.MaxTasks), "tasks")
+	cpu, cpuErr := pickInt64(set["cpu"], int64(requested.CPUMilliCores), int64(f.Defaults.CPU.MilliCores()),
+		int64(builtinCPU.MilliCores()), int64(b.MaxCPUMilliCores), "cpu")
+	if err := errors.Join(memErr, taskErr, cpuErr); err != nil {
+		return workload.ResourceSpec{}, err
+	}
+	r := workload.ResourceSpec{MemoryBytes: memory, MaxTasks: int(tasks), CPUMilliCores: int(cpu)}
+	if !set["memory"] && f.Defaults.Memory == 0 {
+		r.MinMemoryBytes = agruntime.MinWorkloadMemory
+	}
+	return r, nil
 }
 
 func pickInt64(explicit bool, flagValue, configured, builtin, limit int64, name string) (int64, error) {

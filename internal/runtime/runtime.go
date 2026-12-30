@@ -175,7 +175,7 @@ func (r *Runtime) run(ctx context.Context, w *workload.Workload, task bool, ws *
 		}
 	}
 	if err == nil {
-		err = r.guard.admit(spec)
+		err = r.guard.admit(&spec)
 	}
 	if err != nil {
 		reason, detail := ReasonRejectedBaseline, "uninitialized_runtime"
@@ -572,37 +572,31 @@ func (r *Runtime) abortPreparing(w *workload.Workload, group cgroupGroup, rootfs
 	return runner.Result{ExitCode: -1, Reason: reason, Detail: detail, CleanupFailed: cleanupFailed, ResourcesRetained: resourcesRetained, TimedOut: reason == ReasonTimeout, Canceled: reason == ReasonCanceled}, errors.Join(errs...)
 }
 
-func New(config Config) (*Runtime, error) {
+// ResolveHost applies the effective host limits without opening a sandbox.
+// Native tasks use it before allocating the project snapshot.
+func (config Config) ResolveHost() (Config, error) {
 	if config.CgroupRoot == "" {
-		return nil, fmt.Errorf("cgroup root must not be empty")
+		return Config{}, fmt.Errorf("cgroup root must not be empty")
 	}
-	// The host minimum is checked before anything else is initialized.
-	host := config.Host
-	if host == nil {
-		host = realHost{env: hostcheck.DefaultEnv()}
+	if config.Host == nil {
+		config.Host = realHost{env: hostcheck.DefaultEnv()}
 	}
-	cgroupRoot, err := hostcheck.ResolveCgroupRoot(hostcheck.Env{}, config.CgroupRoot)
+	root, err := hostcheck.ResolveCgroupRoot(hostcheck.Env{}, config.CgroupRoot)
+	if err != nil {
+		return Config{}, err
+	}
+	config.CgroupRoot = root
+	capacity, err := config.Host.Capacity(root)
+	if err != nil {
+		return Config{}, fmt.Errorf("measure host capacity: %w", err)
+	}
+	return config.ResolveLimits(capacity)
+}
+
+func New(config Config) (*Runtime, error) {
+	config, err := config.ResolveHost()
 	if err != nil {
 		return nil, err
-	}
-	capacity, err := host.Capacity(cgroupRoot)
-	if err != nil {
-		return nil, fmt.Errorf("measure host capacity: %w", err)
-	}
-	if err := capacity.Check(hostcheck.DefaultMinimum); err != nil {
-		return nil, err
-	}
-	baseline, err := resolveBaseline(config.Baseline, capacity)
-	if err != nil {
-		return nil, fmt.Errorf("invalid baseline: %w", err)
-	}
-	admission, err := resolveAdmission(config.Admission)
-	if err != nil {
-		return nil, fmt.Errorf("invalid admission: %w", err)
-	}
-	lifecycle, err := resolveLifecycle(config.Lifecycle)
-	if err != nil {
-		return nil, fmt.Errorf("invalid lifecycle: %w", err)
 	}
 
 	auditSink := config.Audit
@@ -644,15 +638,15 @@ func New(config Config) (*Runtime, error) {
 	}
 
 	return &Runtime{
-		guard: &guard{cgroupRoot: cgroupRoot, host: host,
-			baseline: baseline, admission: admission},
-		lifecycle:     lifecycle,
+		guard: &guard{cgroupRoot: config.CgroupRoot, host: config.Host,
+			baseline: config.Baseline, admission: config.Admission},
+		lifecycle:     config.Lifecycle,
 		signal:        syscall.Kill,
 		parentDeath:   syscall.SIGKILL,
 		openBootstrap: func() (*os.File, error) { return linux.OpenTrustedExecutable(linux.BootstrapPath) },
 		sandbox:       sandbox,
 		cgroups: linuxCgroupBackend{
-			root: cgroupRoot,
+			root: config.CgroupRoot,
 		},
 		execute:        runner.Run,
 		cleanupTimeout: cleanupTimeout,

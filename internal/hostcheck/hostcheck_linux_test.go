@@ -82,18 +82,18 @@ func TestProbeCapacityUsesMemTotalWithoutCgroupLimits(t *testing.T) {
 func TestProbeCapacityTakesStrictestAncestor(t *testing.T) {
 	h := newFakeHost(t)
 	h.write(scope+"/memory.max", "6442450944\n") // 6 GiB on the scope
-	h.write(slice+"/memory.max", "2147483648\n") // 2 GiB on the parent
+	h.write(slice+"/memory.max", "1073741824\n") // 1 GiB on the parent
 	h.write(scope+"/pids.max", "max\n")
-	h.write(slice+"/pids.max", "300\n")
+	h.write(slice+"/pids.max", "127\n")
 	h.write(slice+"/cpu.max", "50000 100000\n")
 	c, err := ProbeCapacity(h.env, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.MemoryBytes.Value != 2*gib || c.MemoryBytes.Source != slice+"/memory.max" {
+	if c.MemoryBytes.Value != gib || c.MemoryBytes.Source != slice+"/memory.max" {
 		t.Fatalf("memory = %+v", c.MemoryBytes)
 	}
-	if c.PIDs.Value != 300 || c.PIDs.Source != slice+"/pids.max" {
+	if c.PIDs.Value != 127 || c.PIDs.Source != slice+"/pids.max" {
 		t.Fatalf("pids = %+v", c.PIDs)
 	}
 	if c.CPUs.Value != 0.5 || c.CPUs.Source != slice+"/cpu.max" {
@@ -104,7 +104,7 @@ func TestProbeCapacityTakesStrictestAncestor(t *testing.T) {
 		t.Fatalf("expected memory, cpu and pids shortfalls, got %v", err)
 	}
 	msg := c.Check(DefaultMinimum).Error()
-	for _, want := range []string{"memory 2.0 GiB < 4 GB", "cpu 0.5 vCPU < 1 vCPU", "pids 300 < 512", slice + "/memory.max"} {
+	for _, want := range []string{"memory 1.0 GiB < 2 GB", "cpu 0.5 vCPU < 1 vCPU", "pids 127 < 128", slice + "/memory.max"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("error %q missing %q", msg, want)
 		}
@@ -182,15 +182,30 @@ func TestLowAvailabilityDoesNotFailCapacityCheck(t *testing.T) {
 	}
 }
 
-func TestNominalFourGBHostPasses(t *testing.T) {
+func TestNominalTwoGBHostPasses(t *testing.T) {
 	h := newFakeHost(t)
-	h.write("/proc/meminfo", "MemTotal:       3900000 kB\nMemAvailable:   3000000 kB\n") // ~3.7 GiB
+	h.write("/proc/meminfo", "MemTotal:       1950000 kB\nMemAvailable:   1200000 kB\n")
+	h.write(slice+"/memory.max", "1879048192\n") // exactly 1.75 GiB
+	h.write(slice+"/cpu.max", "100000 100000\n")
+	h.write(slice+"/pids.max", "128\n")
 	c, err := ProbeCapacity(h.env, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Check(DefaultMinimum); err != nil {
-		t.Fatalf("a nominal 4 GB host must pass: %v", err)
+		t.Fatalf("a nominal 2 GB host must pass: %v", err)
+	}
+	if got := FormatBytes(c.MemoryBytes.Value); got != "1.75 GiB" {
+		t.Fatalf("rounded the effective minimum to %s", got)
+	}
+	for _, field := range []*Limit{&c.MemoryBytes, &c.CPUs, &c.PIDs} {
+		field.Value--
+		if err := c.Check(DefaultMinimum); err == nil {
+			t.Errorf("accepted shortfall in %s", field.Source)
+		} else if field == &c.MemoryBytes && !strings.Contains(err.Error(), "short by 1 B") {
+			t.Errorf("lost exact memory shortfall: %v", err)
+		}
+		field.Value++
 	}
 }
 

@@ -138,7 +138,7 @@ func newHarness(t *testing.T, host *fakeHost) *cliHarness {
 }
 
 func TestVersionWorksOnUndersizedHost(t *testing.T) {
-	h := newHarness(t, hostWithMemory(2))
+	h := newHarness(t, hostWithMemory(1))
 	if code := run([]string{"version"}, h.deps); code != 0 || !strings.Contains(h.out.String(), "launcher protocol: v4\nbootstrap protocol: v2\n") {
 		t.Fatalf("code=%d out=%q", code, h.out.String())
 	}
@@ -148,28 +148,28 @@ func TestVersionWorksOnUndersizedHost(t *testing.T) {
 }
 
 func TestDoctorReportsUndersizedHost(t *testing.T) {
-	h := newHarness(t, hostWithMemory(2))
+	h := newHarness(t, hostWithMemory(1))
 	code := run([]string{"doctor"}, h.deps)
-	if code != 1 || !strings.Contains(h.out.String(), "✗ memory") || !strings.Contains(h.out.String(), "2.0 GiB") {
+	if code != 1 || !strings.Contains(h.out.String(), "✗ memory") || !strings.Contains(h.out.String(), "1.0 GiB") {
 		t.Fatalf("code=%d out=%s", code, h.out.String())
 	}
-	h = newHarness(t, hostWithMemory(2))
+	h = newHarness(t, hostWithMemory(1))
 	if code := run([]string{"doctor", "--json"}, h.deps); code != 1 || !strings.Contains(h.out.String(), `"ok": false`) {
 		t.Fatalf("json code=%d out=%s", code, h.out.String())
 	}
 }
 
 func TestRunRefusesUndersizedHostBeforeInitializing(t *testing.T) {
-	h := newHarness(t, hostWithMemory(2))
+	h := newHarness(t, hostWithMemory(1))
 	code := run([]string{"run", "--", "/bin/true"}, h.deps)
 	if code != exitUnavailable || h.runtimes != 0 || h.direct != 0 {
 		t.Fatalf("code=%d runtimes=%d direct=%d", code, h.runtimes, h.direct)
 	}
-	if !strings.Contains(h.err.String(), "memory 2.0 GiB < 4 GB") || !strings.Contains(h.err.String(), "agentguard doctor") {
+	if !strings.Contains(h.err.String(), "memory 1.0 GiB < 2 GB") || !strings.Contains(h.err.String(), "agentguard doctor") {
 		t.Fatalf("stderr=%q", h.err.String())
 	}
 	// --unsafe-direct is gated too.
-	h = newHarness(t, hostWithMemory(2))
+	h = newHarness(t, hostWithMemory(1))
 	if code := run([]string{"run", "--unsafe-direct", "--", "/bin/true"}, h.deps); code != exitUnavailable || h.direct != 0 {
 		t.Fatalf("unsafe-direct code=%d direct=%d", code, h.direct)
 	}
@@ -186,7 +186,7 @@ func TestRunSandboxesByDefault(t *testing.T) {
 		t.Fatalf("sandbox CLI omitted restricted security intent: %+v", h.rt.spec.Security)
 	}
 	r := h.rt.spec.Resources
-	if h.rt.spec.Timeout != 10*time.Minute || r.MemoryBytes != 1<<30 || r.MaxTasks != 256 || r.CPUMilliCores != 1000 {
+	if h.rt.spec.Timeout != 10*time.Minute || r.MemoryBytes != 1<<30 || r.MinMemoryBytes != 64<<20 || r.MaxTasks != 256 || r.CPUMilliCores != 1000 {
 		t.Fatalf("built-in defaults not applied: %+v", h.rt.spec)
 	}
 }
@@ -262,7 +262,7 @@ func TestRunFlagsAndModes(t *testing.T) {
 	h = newHarness(t, hostWithMemory(8))
 	code := run([]string{"run", "--memory", "512MiB", "--tasks", "64", "--cpu", "0.5", "--timeout", "30s", "--on-guest-exit", "terminate", "--", "/bin/true"}, h.deps)
 	r := h.rt.spec.Resources
-	if code != 0 || r.MemoryBytes != 512<<20 || r.MaxTasks != 64 || r.CPUMilliCores != 500 ||
+	if code != 0 || r.MemoryBytes != 512<<20 || r.MinMemoryBytes != 0 || r.MaxTasks != 64 || r.CPUMilliCores != 500 ||
 		h.rt.spec.Timeout != 30*time.Second || h.rt.spec.OnGuestExit != "terminate" {
 		t.Fatalf("code=%d spec=%+v", code, h.rt.spec)
 	}
@@ -359,7 +359,7 @@ func TestRunUsesConfigFile(t *testing.T) {
 		t.Fatalf("code=%d stderr=%q", code, h.err.String())
 	}
 	if h.rt.config.Baseline.MaxTasks != 512 || h.rt.config.Lifecycle.OnGuestExit != "terminate" ||
-		h.rt.spec.Resources.MaxTasks != 128 || h.rt.spec.Resources.MemoryBytes != 256<<20 {
+		h.rt.spec.Resources.MaxTasks != 128 || h.rt.spec.Resources.MemoryBytes != 256<<20 || h.rt.spec.Resources.MinMemoryBytes != 0 {
 		t.Fatalf("config not applied: %+v %+v", h.rt.config.Baseline, h.rt.spec)
 	}
 

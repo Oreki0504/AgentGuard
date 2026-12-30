@@ -4,9 +4,34 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
+
+	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
+
+func TestGoParallelismUsesAdmittedResources(t *testing.T) {
+	for _, tc := range []struct {
+		cpu, memoryMiB int
+		want           string
+	}{
+		{1000, 1536, "GOMAXPROCS=1"},
+		{1999, 2048, "GOMAXPROCS=1"},
+		{2000, 768, "GOMAXPROCS=1"},
+		{2000, 1024, "GOMAXPROCS=2"},
+	} {
+		spec := workload.Spec{Resources: workload.ResourceSpec{CPUMilliCores: tc.cpu, MemoryBytes: int64(tc.memoryMiB) << 20}}
+		plain := SandboxConfig{}
+		if env := plain.launchConfig("id", spec, Lifecycle{}, "/root").Env; len(env) != 0 {
+			t.Fatal("changed shell environment", env)
+		}
+		goProfile := SandboxConfig{goRoot: "/opt/go", goCache: "/cache"}
+		if env := goProfile.launchConfig("id", spec, Lifecycle{}, "/root").Env; !slices.Equal(env, []string{tc.want}) {
+			t.Errorf("profile %+v, environment %v", tc, env)
+		}
+	}
+}
 
 func TestPostImportAvailableBlockBoundary(t *testing.T) {
 	for _, block := range []int64{1024, 4096, 65536} {

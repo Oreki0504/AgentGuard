@@ -55,6 +55,16 @@ func TestProfileCommandBytesAndAccess(t *testing.T) {
 	if r.ScriptLimit() >= MaxShellScriptBytes {
 		t.Error("ignored profile-specific environment bytes")
 	}
+	// The launch-time Go parallelism setting must fit even at the exact
+	// script boundary. Snapshot accounts for argv and env terminators.
+	for _, extra := range []int{0, 1} {
+		c := r.command(strings.Repeat("a", r.ScriptLimit()+extra))
+		c.Env = append(c.Env, agruntime.GoParallelismEnv(r.Resources))
+		_, err := snapshot(ToolRequest{Command: c, Capabilities: []Capability{CommandExecution}})
+		if (err == nil) != (extra == 0) {
+			t.Errorf("Go script boundary +%d: %v", extra, err)
+		}
+	}
 	g := Gateway{policy: p}
 	task := &task{shell: &shellTask{rule: r}, maxAccess: workload.WorkspaceReadWrite}
 	for _, tt := range []struct {

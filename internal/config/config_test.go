@@ -34,8 +34,8 @@ func TestShippedExampleParses(t *testing.T) {
 		t.Fatal(err)
 	}
 	if time.Duration(f.Limits.MaxTimeout) != time.Hour || time.Duration(f.Defaults.Timeout) != 10*time.Minute ||
-		f.Limits.MaxMemory != 4<<30 || f.Limits.MaxTasks != 1024 ||
-		f.Limits.MaxCPU != 2 || f.Defaults.Tasks != 256 || f.Admission.MinFreeMemory != 512<<20 ||
+		f.Limits.MaxMemory != 0 || f.Limits.HostReserve != 0 || f.Limits.MaxTasks != 0 || f.Limits.MaxCPU != 0 ||
+		f.Defaults.Memory != 0 || f.Defaults.Tasks != 0 || f.Defaults.CPU != 0 || f.Admission.MinFreeMemory != 0 ||
 		f.Lifecycle.OnGuestExit != "wait" || time.Duration(f.Lifecycle.TerminationGrace) != time.Second {
 		t.Fatalf("parsed = %+v", f)
 	}

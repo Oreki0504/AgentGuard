@@ -33,6 +33,9 @@ func (s SandboxConfig) launchConfig(id string, spec workload.Spec, lifecycle Lif
 		dir = "/"
 	}
 	env := append([]string{}, spec.Env...)
+	if s.goRoot != "" {
+		env = append(env, GoParallelismEnv(spec.Resources))
+	}
 	if s.Network != nil {
 		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 			env = append(env, name+"=http://"+linux.ProxyAddress)

@@ -15,7 +15,17 @@ import (
 	"syscall"
 
 	"github.com/Oreki0504/AgentGuard/internal/runtime/sandbox/linux"
+	"github.com/Oreki0504/AgentGuard/internal/workload"
 )
+
+// GoParallelismEnv bounds default build parallelism after memory admission.
+// Both values occupy the same number of bytes during preflight and launch.
+func GoParallelismEnv(r workload.ResourceSpec) string {
+	if r.CPUMilliCores < 2000 || r.MemoryBytes < 1<<30 {
+		return "GOMAXPROCS=1"
+	}
+	return "GOMAXPROCS=2"
+}
 
 // The operator supplies a release verified when installed. Pin its directory
 // for both the smoke run and the subsequent task. A pin does not freeze file

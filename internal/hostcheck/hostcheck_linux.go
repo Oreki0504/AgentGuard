@@ -39,8 +39,8 @@ type Capacity struct {
 	Warnings    []string
 }
 
-// Availability holds current headroom. It is used only to admit or reject an
-// individual new workload, never to refuse Runtime startup.
+// Availability holds current headroom for project import and workload
+// admission. Runtime construction only checks static capacity.
 type Availability struct {
 	MemoryBytes Limit
 	PIDs        Limit
@@ -53,12 +53,26 @@ type Minimum struct {
 	PIDs        int64
 }
 
-// DefaultMinimum is documented as "4 GB memory, 1 vCPU". A nominal 4 GB VPS
-// usually reports 3.7-3.9 GiB MemTotal, so the memory check uses 3.5 GiB.
+// Allow for memory unavailable to Linux on a nominal 2 GB machine.
 var DefaultMinimum = Minimum{
-	MemoryBytes: 3584 << 20,
+	MemoryBytes: 1792 << 20,
 	CPUs:        1,
-	PIDs:        512,
+	PIDs:        128,
+}
+
+const MinimumMemoryLabel = "2 GB (1.75 GiB effective)"
+
+// MemoryRequirement includes the deficit when a rounded reading might look
+// large enough. Both the CLI and doctor use the same effective threshold.
+func (m Minimum) MemoryRequirement(have float64) string {
+	need := FormatBytes(float64(m.MemoryBytes))
+	if m.MemoryBytes == DefaultMinimum.MemoryBytes {
+		need = MinimumMemoryLabel
+	}
+	if missing := float64(m.MemoryBytes) - have; missing > 0 {
+		need += ", short by " + FormatBytes(missing)
+	}
+	return need
 }
 
 // Shortfall describes one resource below the minimum.
@@ -284,10 +298,7 @@ func ProbeCapacity(env Env, cgroupRoot string) (Capacity, error) {
 func (c Capacity) Check(m Minimum) error {
 	var short []Shortfall
 	if c.MemoryBytes.Value < float64(m.MemoryBytes) {
-		need := FormatBytes(float64(m.MemoryBytes))
-		if m.MemoryBytes == DefaultMinimum.MemoryBytes {
-			need = "4 GB" // The documented requirement; see DefaultMinimum.
-		}
+		need := m.MemoryRequirement(c.MemoryBytes.Value)
 		short = append(short, Shortfall{"memory", FormatBytes(c.MemoryBytes.Value), need, c.MemoryBytes.Source})
 	}
 	if c.CPUs.Value < m.CPUs {
@@ -515,7 +526,11 @@ func FormatBytes(b float64) string {
 	if i == 0 {
 		return fmt.Sprintf("%.0f B", b)
 	}
-	return fmt.Sprintf("%.1f %s", b, units[i])
+	// Keep common quarter-unit thresholds such as 1.75 GiB legible.
+	if math.Trunc(b*10) == b*10 {
+		return fmt.Sprintf("%.1f %s", b, units[i])
+	}
+	return fmt.Sprintf("%.2f %s", b, units[i])
 }
 
 func formatCPUs(v float64) string {

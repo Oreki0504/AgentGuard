@@ -77,6 +77,10 @@ func (r ShellRule) command(script string) Command {
 
 func (r ShellRule) ScriptLimit() int {
 	limit := MaxShellScriptBytes + len(shellLocale) + len(shellPath) + 2
+	if r.GoToolchain != nil {
+		// Runtime chooses the value from the admitted cgroup limits.
+		limit -= len(agruntime.GoParallelismEnv(r.Resources)) + 1
+	}
 	for _, e := range r.command("").Env {
 		limit -= len(e) + 1
 	}

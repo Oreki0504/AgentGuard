@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -53,7 +54,7 @@ func testGuardWith(h *fakeHost) *guard {
 	if err != nil {
 		panic(err)
 	}
-	a, err := resolveAdmission(Admission{})
+	a, err := resolveAdmission(Admission{}, h.capacity)
 	if err != nil {
 		panic(err)
 	}
@@ -103,6 +104,32 @@ func TestResolveBaselineDefaults(t *testing.T) {
 	}
 }
 
+func TestAdaptiveLimits(t *testing.T) {
+	const mib = 1 << 20
+	for _, tc := range []struct{ total, reserve, free, limit int64 }{
+		{1792, 512, 256, 1280},
+		{2048, 512, 256, 1536},
+		{3072, 768, 384, 2304},
+		{4096, 1024, 512, 3072},
+		{8192, 1024, 512, 4096},
+	} {
+		c := passingHost().capacity
+		c.MemoryBytes.Value = float64(tc.total * mib)
+		c.CPUs.Value, c.PIDs.Value = 1, 128
+		resolved, err := (Config{}).ResolveLimits(c)
+		b := resolved.Baseline
+		if err != nil || b.HostReserveBytes != tc.reserve*mib || b.MaxMemoryBytes != tc.limit*mib ||
+			b.MaxCPUMilliCores != 1000 || b.MaxTasks != 128 || resolved.Admission.MinFreeMemoryBytes != tc.free*mib {
+			t.Fatalf("%d MiB: %+v %v", tc.total, resolved, err)
+		}
+	}
+	cfg := Config{Baseline: Baseline{HostReserveBytes: 640 * mib}, Admission: Admission{MinFreeMemoryBytes: 256 * mib}}
+	got, err := cfg.ResolveLimits(passingHost().capacity)
+	if err != nil || got.Admission != cfg.Admission || got.Baseline.HostReserveBytes != cfg.Baseline.HostReserveBytes {
+		t.Fatal("changed explicit settings", got, err)
+	}
+}
+
 func TestResolveBaselineRejectsWhatHostCannotHonor(t *testing.T) {
 	c := passingHost().capacity
 	cases := map[string]Baseline{
@@ -136,14 +163,56 @@ func TestResolveBaselineRejectsWhatHostCannotHonor(t *testing.T) {
 }
 
 func TestResolveAdmission(t *testing.T) {
-	a, err := resolveAdmission(Admission{})
+	a, err := resolveAdmission(Admission{}, passingHost().capacity)
 	if err != nil || a.MinFreeMemoryBytes != 512<<20 {
 		t.Fatalf("a=%+v err=%v", a, err)
 	}
-	for _, bad := range []int64{-1, 32 << 20} {
-		if _, err := resolveAdmission(Admission{MinFreeMemoryBytes: bad}); err == nil {
+	for _, bad := range []int64{-1, 32 << 20, (256 << 20) - 1} {
+		if _, err := resolveAdmission(Admission{MinFreeMemoryBytes: bad}, passingHost().capacity); err == nil {
 			t.Fatalf("%d accepted", bad)
 		}
+	}
+}
+
+func TestMemoryLimitDiagnostics(t *testing.T) {
+	h := passingHost()
+	if _, err := resolveAdmission(Admission{MinFreeMemoryBytes: (256 << 20) - 1}, h.capacity); err == nil ||
+		!strings.Contains(err.Error(), "short by 1 B") {
+		t.Fatalf("missing one-byte shortfall: %v", err)
+	}
+	h.availability.MemoryBytes.Value = (768 << 20) - 4096
+	a := Admission{MinFreeMemoryBytes: 256 << 20}
+	r := workload.ResourceSpec{MemoryBytes: 2 << 30, MinMemoryBytes: 512 << 20}
+	if _, err := a.Fit(r, h.availability); err == nil || !strings.Contains(err.Error(), "short by 4.0 KiB") {
+		t.Fatalf("missing page shortfall: %v", err)
+	}
+}
+
+func TestAdmissionPendingMemory(t *testing.T) {
+	h := passingHost()
+	a := Admission{MinFreeMemoryBytes: 256 << 20}
+	r := workload.ResourceSpec{MemoryBytes: 2 << 30, MinMemoryBytes: 512 << 20}
+	h.availability.MemoryBytes.Value = 896 << 20
+	got, err := a.Probe(h, "/sys/fs/cgroup/test", r, 128<<20)
+	if err != nil || got.MemoryBytes != 512<<20 {
+		t.Fatalf("exact fit with snapshot: %+v, %v", got, err)
+	}
+	h.availability.MemoryBytes.Value -= 128 << 20
+	got, err = a.Probe(h, "/sys/fs/cgroup/test", r, 0)
+	if err != nil || got.MemoryBytes != 512<<20 || h.availCalls != 2 {
+		t.Fatalf("fresh sample after import: %+v, %v", got, err)
+	}
+	h.availability.MemoryBytes.Value--
+	if _, err := a.Probe(h, "/sys/fs/cgroup/test", r, 0); err == nil {
+		t.Fatal("admitted a command after headroom decreased")
+	}
+	if _, err := a.Probe(h, "/sys/fs/cgroup/test", r, -1); err == nil {
+		t.Fatal("negative snapshot increased headroom")
+	}
+	h.availability.MemoryBytes.Value = 0
+	a.MinFreeMemoryBytes = math.MaxInt64
+	if _, err := a.Probe(h, "/sys/fs/cgroup/test", r, 128<<20); err == nil {
+		t.Fatal("free floor plus snapshot wrapped into a positive budget")
 	}
 }
 
@@ -155,15 +224,17 @@ func TestBaselineCheck(t *testing.T) {
 	}
 	mutate := func(f func(*workload.Spec)) workload.Spec { s := ok; f(&s); return s }
 	cases := map[string]workload.Spec{
-		"timeout":      mutate(func(s *workload.Spec) { s.Timeout = 0 }),
-		"timeout max":  mutate(func(s *workload.Spec) { s.Timeout = time.Hour + 1 }),
-		"memory":       mutate(func(s *workload.Spec) { s.Resources.MemoryBytes = 0 }),
-		"memory max":   mutate(func(s *workload.Spec) { s.Resources.MemoryBytes = 4*testGiB + 1 }),
-		"tasks":        mutate(func(s *workload.Spec) { s.Resources.MaxTasks = 15 }),
-		"tasks max":    mutate(func(s *workload.Spec) { s.Resources.MaxTasks = 1025 }),
-		"cpu":          mutate(func(s *workload.Spec) { s.Resources.CPUMilliCores = 9 }),
-		"cpu max":      mutate(func(s *workload.Spec) { s.Resources.CPUMilliCores = 4001 }),
-		"zero timeout": mutate(func(s *workload.Spec) { s.Timeout = 0; s.Resources = workload.ResourceSpec{} }),
+		"timeout":         mutate(func(s *workload.Spec) { s.Timeout = 0 }),
+		"timeout max":     mutate(func(s *workload.Spec) { s.Timeout = time.Hour + 1 }),
+		"memory":          mutate(func(s *workload.Spec) { s.Resources.MemoryBytes = 0 }),
+		"memory max":      mutate(func(s *workload.Spec) { s.Resources.MemoryBytes = 4*testGiB + 1 }),
+		"floor too low":   mutate(func(s *workload.Spec) { s.Resources.MinMemoryBytes = 1 }),
+		"floor above cap": mutate(func(s *workload.Spec) { s.Resources.MinMemoryBytes = s.Resources.MemoryBytes + 1 }),
+		"tasks":           mutate(func(s *workload.Spec) { s.Resources.MaxTasks = 15 }),
+		"tasks max":       mutate(func(s *workload.Spec) { s.Resources.MaxTasks = 1025 }),
+		"cpu":             mutate(func(s *workload.Spec) { s.Resources.CPUMilliCores = 9 }),
+		"cpu max":         mutate(func(s *workload.Spec) { s.Resources.CPUMilliCores = 4001 }),
+		"zero timeout":    mutate(func(s *workload.Spec) { s.Timeout = 0; s.Resources = workload.ResourceSpec{} }),
 	}
 	for name, spec := range cases {
 		var rejected *RejectedError
@@ -193,7 +264,7 @@ func TestBaselineCheck(t *testing.T) {
 
 func TestNewRefusesHostBelowMinimumBeforeAnythingElse(t *testing.T) {
 	h := passingHost()
-	h.capacity.MemoryBytes = hostcheck.Limit{Value: float64(2 * testGiB), Source: "/proc/meminfo"}
+	h.capacity.MemoryBytes = hostcheck.Limit{Value: float64(testGiB), Source: "/proc/meminfo"}
 	// An invalid launcher proves the host check runs first.
 	_, err := New(Config{CgroupRoot: "/sys/fs/cgroup/test", Host: h, Sandbox: &SandboxConfig{Launcher: "relative"}})
 	var insufficient *hostcheck.InsufficientError
@@ -293,17 +364,16 @@ func TestRunAdmission(t *testing.T) {
 		})
 	}
 
-	// A large request is admitted while free memory is above the floor:
-	// requested memory is not compared with current headroom.
+	// An exact request must leave the free-memory floor intact.
 	h := passingHost()
 	h.availability.MemoryBytes.Value = float64(600 << 20)
 	rt, backend, _, executed := rejectionRuntime(h)
 	spec := testSpec(workload.Spec{Command: "/bin/true"})
 	spec.Resources.MemoryBytes = 2 * testGiB
 	w, _ := workload.New("admission-large", spec)
-	rt.Run(context.Background(), w)
-	if !backend.created || !*executed {
-		t.Fatal("request above current headroom but within limits must be admitted")
+	var rejected *RejectedError
+	if _, err := rt.Run(t.Context(), w); !errors.As(err, &rejected) || rejected.Detail != "available_memory" || backend.created || *executed {
+		t.Fatalf("oversized exact request admitted or misclassified: %v", err)
 	}
 
 	// The same Runtime keeps serving after a rejection.
@@ -318,6 +388,43 @@ func TestRunAdmission(t *testing.T) {
 	rt.Run(context.Background(), w3)
 	if !*executed {
 		t.Fatal("runtime must keep serving after a rejection")
+	}
+}
+
+func TestLiveMemoryFitPerWorkload(t *testing.T) {
+	const mib = 1 << 20
+	h := passingHost()
+	h.capacity.MemoryBytes.Value = float64(2 * testGiB)
+	rt, backend, _, executed := rejectionRuntime(h)
+	spec := testSpec(workload.Spec{Command: "/bin/true"})
+	spec.Resources.MemoryBytes = 1536 * mib
+	spec.Resources.MinMemoryBytes = 512 * mib
+	for i, tc := range []struct{ available, granted int64 }{
+		{1800 * mib, 1536 * mib},
+		{300 * mib, 0}, // Only 44 MiB beyond the free-memory floor.
+		{768*mib - 1, 0},
+		{768 * mib, 512 * mib},
+		{1024*mib + 1, 768 * mib},
+		{2048 * mib, 1536 * mib},
+	} {
+		h.availability.MemoryBytes.Value = float64(tc.available)
+		backend.created, *executed = false, false
+		w, err := workload.New("adaptive", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = rt.Run(t.Context(), w)
+		if h.availCalls != i+1 || w.Spec().Resources != spec.Resources {
+			t.Fatal("expected one fresh measurement and an immutable requested spec")
+		}
+		if tc.granted == 0 {
+			var rejected *RejectedError
+			if !errors.As(err, &rejected) || rejected.Detail != "available_memory" || backend.created || *executed {
+				t.Fatalf("headroom %d: workload should be refused before creation, got %v", tc.available, err)
+			}
+		} else if !backend.created || !*executed || backend.resources.MemoryBytes != tc.granted {
+			t.Fatalf("headroom %d: cgroup %+v, want %d, err %v", tc.available, backend.resources, tc.granted, err)
+		}
 	}
 }
 

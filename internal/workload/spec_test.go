@@ -31,6 +31,16 @@ func TestSpecValidate(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "negative adaptive memory floor",
+			spec:    Spec{Command: "echo", Resources: ResourceSpec{MemoryBytes: 1024, MinMemoryBytes: -1}},
+			wantErr: true,
+		},
+		{
+			name:    "adaptive floor above memory cap",
+			spec:    Spec{Command: "echo", Resources: ResourceSpec{MemoryBytes: 1024, MinMemoryBytes: 1025}},
+			wantErr: true,
+		},
+		{
 			name: "empty command",
 			spec: Spec{
 				Command: "",

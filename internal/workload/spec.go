@@ -30,6 +30,10 @@ const (
 
 type ResourceSpec struct {
 	MemoryBytes int64
+	// A positive floor lets admission reduce a built-in memory cap to fit
+	// current headroom. Zero keeps an explicit request exact. This field
+	// never sets memory.min or reserves physical memory.
+	MinMemoryBytes int64
 	// MaxTasks bounds processes plus threads (cgroup pids.max).
 	MaxTasks      int
 	CPUMilliCores int
@@ -44,6 +48,9 @@ func (s Spec) Validate() error {
 	}
 	if s.Resources.MemoryBytes < 0 {
 		return fmt.Errorf("memory limit must not be negative")
+	}
+	if s.Resources.MinMemoryBytes < 0 || s.Resources.MinMemoryBytes > s.Resources.MemoryBytes {
+		return fmt.Errorf("memory floor must be within the memory limit")
 	}
 	if s.Resources.MaxTasks < 0 {
 		return fmt.Errorf("task limit must not be negative")
