@@ -109,8 +109,8 @@ func protectedPaths(paths ...string) error {
 		if name == "" {
 			continue
 		}
-		if name == store || strings.HasPrefix(store, name+"/") || strings.HasPrefix(name, store+"/") {
-			return errors.New("credential storage must be outside the project, toolchain and output")
+		if name == "/" || name == store || strings.HasPrefix(store, name+"/") || strings.HasPrefix(name, store+"/") {
+			return errors.New("path must not overlap credential storage")
 		}
 	}
 	return nil

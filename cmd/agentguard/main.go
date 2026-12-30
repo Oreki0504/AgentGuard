@@ -216,6 +216,11 @@ func cmdRun(args []string, d deps) int {
 			fmt.Fprintf(d.stderr, "agentguard: %s: %v\n", exposure.flag, err)
 			return exitUsage
 		}
+		// Even a read-only mount would disclose the account to the guest.
+		if err := protectedPaths(source); err != nil {
+			fmt.Fprintf(d.stderr, "agentguard: %s: %v\n", exposure.flag, err)
+			return exitUsage
+		}
 		// A guest must not edit or create the configuration for later runs.
 		if path := loaded.CandidatePath; !exposure.readOnly && path != "" && config.Within(path, source) {
 			fmt.Fprintf(d.stderr, "agentguard: config %s may be inside writable %s %s\n", path, exposure.flag, source)

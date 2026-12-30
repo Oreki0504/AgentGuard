@@ -35,9 +35,14 @@ grant for plan usage. An eligible account and consent are required.
 The store is `$XDG_CONFIG_HOME/agentguard/credentials/chatgpt.json`,
 normally `~/.config/agentguard/credentials/chatgpt.json`. The final
 directory must be private (0700) and the file owner-only (0600).
-Keep it outside the project, toolchain and results. One login generation
+Keep it outside the project, toolchain and results. The `run` command
+also rejects workspace and scratch mounts that overlap the credential
+directory, including read-only mounts. One login generation
 and account are bound per task. Refresh is serialized across processes.
-Grant changes are committed by atomic replacement. A normal task exit,
+Grant changes are committed by atomic replacement. If issuer keys are
+temporarily unavailable after rotation, the private store keeps the new
+grant pending. The next request must verify it against the bound account
+before use. Logout also revokes a pending refresh token. A normal task exit,
 including a failed trial, leaves the login available to the next CLI
 process. Run `login` again only if a new authorization is needed.
 
