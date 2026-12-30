@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import threading
 
@@ -25,6 +26,12 @@ GOAL = {
 }
 SELECTION = {"go": ["go.mod", "internal/workload"], "shell": ["README.md", "test.sh", "labels.sh"]}
 CHECK = {"go": "go test -count=1 -v ./internal/workload", "shell": "sh test.sh"}
+# Match a complete package result. An empty selection also starts with
+# "ok" and the package name, but ends with "[no tests to run]".
+GO_PACKAGE_OK = re.compile(
+    r"ok\s+github\.com/Oreki0504/AgentGuard/internal/workload\s+"
+    r"(?:[0-9]+(?:\.[0-9]+)?s|\(cached\))(?:\s+coverage: [^\[\]]+)?"
+)
 EDIT = {
     "shell": "sed 's|items / capacity|(items + capacity - 1) / capacity|' labels.sh > fixed && mv fixed labels.sh",
     "go": f"sed 's|cloned.Args = spec.Args|cloned.Args = append([]string(nil), spec.Args...)|' {SPEC} > fixed && mv fixed {SPEC}",
@@ -190,28 +197,89 @@ def scripted(profile, manifest, expected):
         thread.join()
 
 
-def check_workload(events, wid, outcome):
+def checked_execution(obs, *, independent=False):
+    """Validate the guest result before trusting a tool outcome or its output."""
+    result = obs.get("execution")
+    outcome = obs.get("outcome")
+    timed_out = outcome == "timed_out"
+    require(isinstance(result, dict) and result.get("timed_out") is timed_out and
+            type(result.get("descendants_killed")) is bool and
+            all(result.get(k) is False for k in ("canceled", "cleanup_failed", "resources_retained")),
+            "incomplete or inconsistent workload result")
+    for stream in ("stdout", "stderr"):
+        truncated = result.get(stream + "_truncated")
+        require(isinstance(result.get(stream), str) and type(truncated) is bool and
+                not (independent and truncated), "incomplete " + stream + " evidence")
+    code = result.get("exit_code")
+    exited = result.get("guest_exited")
+    # JSON booleans compare equal to integers in Python.
+    require(type(code) is int and type(exited) is bool and (0 <= code <= 255 if exited else code == -1),
+            "invalid guest exit evidence")
+    if timed_out:
+        require(not independent and result.get("state") == "failed", "incomplete command or invalid timeout state")
+    else:
+        require(result.get("state") == "finished" and exited and
+                outcome == ("succeeded" if code == 0 else "command_failed"),
+                "command outcome disagrees with guest exit")
+    return result
+
+
+def check_workload(events, wid, obs):
     """Consume this Workload through cleanup before the next tool event."""
     stages = []
     for event in events:
         require(event["gateway"] == "runtime" and event.get("workload_id") == wid and
                 "request_id" not in event, "unbound or overlapping workload")
         kind = event["type"]
-        if kind in ("workload_stopping", "workload_draining", "descendants_killed"):
-            require(stages and stages[-1] == "workload_started", "shutdown outside active workload")
-            continue
-        stages.append(kind)
+        stages.append((kind, event.get("reason", "")))
         if kind in ("workload_finished", "workload_failed"):
             break
-    terminal = "workload_failed" if outcome == "timed_out" else "workload_finished"
-    require(stages == ["workload_validating", "workload_preparing", "workload_starting",
-                       "workload_started", "workload_cleanup_started", terminal],
-            "incomplete or out-of-order workload lifecycle")
+
+    execution = checked_execution(obs)
+    reason = execution.get("runtime_reason", "")
+    require(obs.get("reason") == (reason or obs["outcome"]), "tool reason disagrees with execution")
+    timed_out = obs["outcome"] == "timed_out"
+    preparing = [("workload_validating", ""), ("workload_preparing", "")]
+    starting = preparing + [("workload_starting", "")]
+    running = starting + [("workload_started", "")]
+    draining = running + [("workload_draining", "")]
+    killed = [("descendants_killed", "")] if execution["descendants_killed"] else []
+    cleanup = [("workload_cleanup_started", "")]
+    if not timed_out:
+        require(reason in ("", "guest_exited"), "unexpected workload finish reason")
+        allowed = [running, draining] if not reason else [running + [("workload_stopping", reason)]]
+        tail = killed + cleanup + [("workload_finished", reason)]
+    else:
+        require(reason in ("timeout", "startup_timeout", "drain_timeout"), "inconsistent timeout reason")
+        if ("workload_started", "") not in stages:
+            require(not execution["guest_exited"], "guest exit before workload start")
+        if reason == "drain_timeout" or killed:
+            require(execution["guest_exited"], "missing guest exit before descendant cleanup")
+        failed = [("workload_failed", reason)]
+        # abortPreparing has no child or sandbox session and therefore emits
+        # neither a stop nor a sandbox failure event.
+        if reason == "timeout" and not killed and stages == preparing + cleanup + failed:
+            return
+        if reason == "startup_timeout":
+            # A startup failure can be reclassified when the runner reports
+            # expiry. No guest has reached READY on this path.
+            allowed = [starting + [("workload_stopping", stop)] for stop in ("startup_timeout", "startup_failed")]
+            stage = stages[-2][1] if len(stages) >= 2 else ""
+            require(not killed and stage in ("execution", "config", "namespace", "rootfs", "privilege",
+                                             "exec", "protocol", "init"), "invalid startup timeout")
+        else:
+            prefixes = [draining] if reason == "drain_timeout" else [running]
+            if reason == "timeout" and not killed:
+                prefixes.append(starting)  # command deadline before READY
+            allowed = [prefix + [("workload_stopping", reason)] for prefix in prefixes]
+            stage = reason
+        tail = killed + cleanup + [("sandbox_failed", stage)] + failed
+    require(any(stages == prefix + tail for prefix in allowed), "incomplete or out-of-order workload lifecycle")
 
 
 def check_attempts(events, report, observations):
     """Cross-check each ordered turn against its independent observation."""
-    attempts = (e for e in events if e["gateway"] in ("model", "tool", "runtime"))
+    attempts = iter(events)
     seen, workloads = set(), set()
     workspace = None
 
@@ -243,17 +311,18 @@ def check_attempts(events, report, observations):
         require(obs["task_id"] == report["task_id"] and obs["subject_id"] == report["subject_id"]
                 and obs["decision"] in ("ALLOW", "DENY"), "unbound observation")
         req, decision = obs["request_id"], obs["decision"]
-        take("tool_decision", request_id=req, decision=decision, workload_id=None)
+        access = obs.get("granted_access")
+        take("tool_decision", request_id=req, decision=decision, workload_id=None, granted_access=access)
         wid = obs.get("workload_id")
         if decision == "ALLOW":
             require(wid and wid not in workloads and "execution" in obs, "missing or repeated execution")
             workloads.add(wid)
-            take("tool_execution", request_id=req, workload_id=wid, decision=decision)
-            check_workload(attempts, wid, obs["outcome"])
+            take("tool_execution", request_id=req, workload_id=wid, decision=decision, granted_access=access)
+            check_workload(attempts, wid, obs)
         else:
             require(not wid and "execution" not in obs and obs["outcome"] == "not_started", "denied execution")
         tools.append(take("tool_completed", request_id=req, workload_id=wid, decision=decision,
-                          outcome=obs["outcome"]))
+                          outcome=obs["outcome"], granted_access=access, reason=obs.get("reason")))
         if agent:
             take("model_tool_link", request_id=proposal, tool_request_id=req)
     turns = len(tools) + int(report["answered"]) if agent else 0
@@ -266,23 +335,42 @@ def check_attempts(events, report, observations):
     return tools
 
 
-def audit_summary(output, report, observations, *, qualification_id=None):
+def audit_summary(output, report, observations, *, qualification=None):
     lines = (output / "audit.jsonl").read_text()
     require(all(word not in lines for word in (MARKER, '"stdout"', '"stderr"', '"detail"', "call-", "/home/", "/tmp/")),
             "sensitive data in audit")
     events = [json.loads(line) for line in lines.splitlines()]
     # Only the Go toolchain probe shares the audit stream with the main task.
     tasks = {report["task_id"]}
-    if qualification_id is not None:
-        tasks.add(qualification_id)
+    require((report["profile"] == "go") == (qualification is not None), "missing or unexpected qualification")
+    if qualification is not None:
+        probe_id = qualification["task_id"]
+        require(probe_id and probe_id not in tasks and qualification["subject_id"] == report["subject_id"] and
+                qualification.get("decision") == "ALLOW" and qualification.get("outcome") == "succeeded" and
+                qualification.get("granted_access") == "read_only", "unbound Go qualification")
+        tasks.add(probe_id)
     require(all(tasks) and {e["task_id"] for e in events} == tasks and report["subject_id"] and
             all(e["subject_id"] == report["subject_id"] and e["policy_version"] for e in events), "unbound audit")
     require(not any(e.get("cleanup_failed") or e.get("resources_retained") for e in events),
             "incomplete workload cleanup")
-    require(events[0]["task_id"] == events[-1]["task_id"] == report["task_id"] and
+    require(len(events) >= 2 and events[0]["gateway"] == events[-1]["gateway"] == "task" and
+            events[0]["task_id"] == events[-1]["task_id"] == report["task_id"] and
             events[0]["type"] == "task_started" and events[-1]["type"] == "task_drained" and
-            events[-1]["outcome"] == report["status"], "missing task lifecycle")
-    events = [e for e in events if e["task_id"] == report["task_id"]]
+            events[-1]["outcome"] == report["status"] and events[-1].get("reason") == report.get("reason"),
+            "missing task lifecycle")
+    events = events[1:-1]
+    if qualification is not None:
+        # The offline probe runs to completion before the main binding. Consume
+        # its entire prefix, without silently discarding foreign gateway events.
+        end = next((i for i, e in enumerate(events) if e["task_id"] != probe_id), len(events))
+        probe, events = events[:end], events[end:]
+        expected = dict(task_id=probe_id, subject_id=report["subject_id"], mode="scripts", shell_attempts=1,
+                        answered=False, meter={"turns": 0}, last_tool=qualification)
+        check_attempts(probe, expected, [qualification])
+        for field in ("request_id", "workload_id", "workspace_id"):
+            ids = {e[field] for e in probe if field in e}
+            require(not any(e.get(field) in ids for e in events), "qualification reused a main task ID")
+    require(all(e["task_id"] == report["task_id"] for e in events), "interleaved task audit")
     tools = check_attempts(events, report, observations)
     admitted = sum(e["decision"] == "ALLOW" for e in tools)
     require(admitted == report["meter"]["shell_calls"], "wrong admission count")
@@ -299,7 +387,9 @@ def invoke(args, stage, files, scripts=None):
     populate(source, files)
     command = [str(args.binary), "task", "--project", str(source), "--output", str(output),
                "--deadline", args.deadline, "--profile", args.profile, "--network", "disabled",
-               "--startup-timeout", args.startup_timeout, "--shell-timeout", args.shell_timeout]
+               "--startup-timeout", args.startup_timeout]
+    if args.shell_timeout is not None:
+        command += ["--shell-timeout", args.shell_timeout]
     if os.environ.get("AGENTGUARD_LAUNCHER"):
         command += ["--launcher", os.environ["AGENTGUARD_LAUNCHER"]]
     for p in SELECTION[args.profile]:
@@ -307,7 +397,8 @@ def invoke(args, stage, files, scripts=None):
     if args.profile == "go":
         command += ["--go-root", str(args.go_root), "--go-version", args.go_version]
     env = {k: v for k, v in os.environ.items() if k in {
-        "AGENTGUARD_CGROUP_ROOT", "FUSE2FS_BIN", "PATH", "HOME", "XDG_CONFIG_HOME"}}
+        "AGENTGUARD_CGROUP_ROOT", "AGENTGUARD_CONFIG", "AGENTGUARD_CHECKED_LAUNCHER",
+        "FUSE2FS_BIN", "PATH", "HOME", "XDG_CONFIG_HOME"}}
 
     def run():
         return subprocess.run(command, env=env, stdout=subprocess.DEVNULL).returncode
@@ -345,13 +436,12 @@ def invoke(args, stage, files, scripts=None):
     report = json.loads((output / "result/report.json").read_text())
     observations = [json.loads(line) for line in (output / "observations.jsonl").read_text().splitlines()]
     require(report["cleanup"] == "complete" and report["network"] == "disabled", "cleanup or isolation failed")
-    qualification_id = None
+    require(report["profile"] == args.profile and report["mode"] == ("scripts" if scripts else "agent"),
+            "wrong task profile or mode")
+    probe = None
     if args.profile == "go":
         probe = json.loads((output / "qualification.json").read_text())
-        qualification_id = probe["task_id"]
-        require(probe["outcome"] == "succeeded" and qualification_id and qualification_id != report["task_id"] and
-                probe["subject_id"] == report["subject_id"] and
-                "test binary ran" in probe["execution"]["stdout"] and
+        require("test binary ran" in checked_execution(probe, independent=True)["stdout"] and
                 report["go_version"] == args.go_version and report["qualification_ns"] > 0,
                 "missing offline Go qualification evidence")
     require(all(MARKER.encode() not in p.read_bytes() for p in output.rglob("*") if p.is_file()), "marker leaked")
@@ -359,9 +449,8 @@ def invoke(args, stage, files, scripts=None):
         require(report["status"] == "completed" and len(observations) == len(scripts) and
                 observations[-1]["outcome"] == ("succeeded" if rc == 0 else "command_failed"),
                 "scripted task exit disagrees with the final observation")
-        require(all(o["granted_access"] == "read_only" and not o["execution"]["stdout_truncated"]
-                    and not o["execution"]["stderr_truncated"] for o in observations),
-                "incomplete independent evidence")
+        require(all(o["granted_access"] == "read_only" for o in observations),
+                "independent verification needs a read-only workspace")
     elif not args.live:
         require(report["status"] == "budget_exceeded" and report["reason"] == "max_turns" and
                 not report["answered"] and report["partial"] and report["last_tool"]["outcome"] == "succeeded" and
@@ -372,7 +461,7 @@ def invoke(args, stage, files, scripts=None):
                 report["meter"]["turns"] == args.max_turns, "invalid partial live result")
     else:
         require(report["status"] == "completed" and report["answered"], "live run unanswered")
-    summary = audit_summary(output, report, observations, qualification_id=qualification_id)
+    summary = audit_summary(output, report, observations, qualification=probe)
     for stats, obs in zip(summary["workloads"], (o for o in observations if "execution" in o)):
         stats["duration_ns"] = obs["execution"]["duration_ns"]
     for field in ("status", "reason", "answered", "partial", "cleanup", "meter", "duration_ns",
@@ -386,19 +475,27 @@ def invoke(args, stage, files, scripts=None):
 
 def shell_checks(args, stage, files):
     observed = invoke(args, stage, files, [f"sh labels.sh {count}" for count in COUNTS])
-    for item in observed:
-        require(item["outcome"] == "succeeded" and not item["execution"]["stderr"], "invalid label run")
-    return [n for n, item in zip(COUNTS, observed) if item["execution"]["stdout"] != f"{(n+11)//12}\n"]
+    failed = []
+    for n, item in zip(COUNTS, observed, strict=True):
+        result = checked_execution(item, independent=True)
+        clean = result["exit_code"] == 0 and not result["stderr"]
+        # The baseline must reproduce wrong numbers. A candidate that
+        # exits nonzero or prints a diagnostic fails that input outright.
+        require(clean or stage == "independent", "invalid label baseline")
+        if not clean or result["stdout"] != f"{(n+11)//12}\n":
+            failed.append(n)
+    return failed
 
 
 def go_checks(args, stage, files):
     item, = invoke(args, stage, files, ["test ! -e /cache/go/probe && " + CHECK["go"]])
-    passed = item["outcome"] == "succeeded"
+    result = checked_execution(item, independent=True)
+    passed = result["exit_code"] == 0
     # A candidate may not even build. A passing suite must run the target
     # test, and only that test's failure demonstrates the seeded regression.
     if passed or stage == "seeded":
         marker = "--- PASS: TestNewCopiesSpec (" if passed else "--- FAIL: TestNewCopiesSpec ("
-        require(any(line.startswith(marker) for line in item["execution"]["stdout"].splitlines()),
+        require(any(line.startswith(marker) for line in result["stdout"].splitlines()),
                 "missing test execution")
     return passed
 
@@ -415,7 +512,7 @@ def repair_checks(profile, attempts, *, live=False):
         if profile == "go":
             red = any(line.startswith("--- FAIL: TestNewCopiesSpec (") for line in lines)
             green = any((live and line.startswith("--- PASS: TestNewCopiesSpec (")) or
-                        line.split()[:2] == ["ok", "github.com/Oreki0504/AgentGuard/internal/workload"]
+                        GO_PACKAGE_OK.fullmatch(line.strip())
                         for line in lines)
         else:
             red = "items=13 expected=2 got=1" in lines
@@ -472,7 +569,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=REPO / "bin/agentguard")
     parser.add_argument("--deadline", default="30m")
     parser.add_argument("--startup-timeout", default="5s")
-    parser.add_argument("--shell-timeout", default="10m")
+    parser.add_argument("--shell-timeout", help="override the host's default task command timeout")
     parser.add_argument("--profile", choices=GOAL, default="shell")
     parser.add_argument("--go-root", type=Path)
     parser.add_argument("--go-version")
