@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 )
 
 var errSize = errors.New("response_too_large")
 
-// Discard each event after processing it. Only the completed response provides
-// replayable output. In particular, a tool .done event cannot trigger execution.
+// Only the completed response provides replayable output.
+// In particular, a tool .done event cannot trigger execution.
 func readStream(r io.Reader, c Config) (Turn, error) {
 	limited := &io.LimitedReader{R: r, N: int64(c.MaxResponseBytes) + 1}
 	br := bufio.NewReader(limited)
@@ -144,6 +145,8 @@ func parseEvent(frame []byte, strictFields bool) (*event, error) {
 	var header struct {
 		Type     string    `json:"type"`
 		Response *response `json:"response"`
+		ItemID   string    `json:"item_id"`
+		Index    *int      `json:"output_index"`
 	}
 	if err := json.Unmarshal(payload, &header); err != nil {
 		return nil, errors.New("invalid_event_envelope")
@@ -154,7 +157,7 @@ func parseEvent(frame []byte, strictFields bool) (*event, error) {
 	if name != "" && name != "message" && name != header.Type {
 		return nil, errors.New("conflicting_event_type")
 	}
-	e := event{Type: header.Type, Response: header.Response}
+	e := event{Type: header.Type, Response: header.Response, ItemID: header.ItemID, Index: header.Index}
 	switch e.Type {
 	case "response.output_item.added", "response.output_item.done":
 		if json.Unmarshal(payload, &e) != nil {
@@ -171,11 +174,86 @@ func parseEvent(frame []byte, strictFields bool) (*event, error) {
 type stream struct {
 	cfg                          Config
 	responseID                   string
+	observed                     map[int]*observedItem
 	hasCall, deltaDone, itemDone bool
 	callID, itemID               string
 	index                        *int
 	delta                        strings.Builder
 	arguments                    string
+}
+
+// Only retain identity and completed message content for consistency checks.
+// Indices are supplied by the provider, so never allocate a slice by index.
+type observedItem struct {
+	kind, id, phase string
+	done            bool
+	content         []contentPart
+}
+
+func (s *stream) observe(e *event, kind string) error {
+	if e.Index == nil {
+		// Some informational progress events have no item identity.
+		if e.Item == nil && e.ItemID == "" {
+			return nil
+		}
+		return errTurn
+	}
+	if *e.Index < 0 {
+		return errTurn
+	}
+	if s.observed == nil {
+		s.observed = make(map[int]*observedItem)
+	}
+	o := s.observed[*e.Index]
+	if o == nil {
+		o = &observedItem{kind: kind}
+		s.observed[*e.Index] = o
+	} else if o.kind != kind || o.done || e.Type == "response.output_item.added" {
+		return errTurn
+	}
+	id := e.ItemID
+	if item := e.Item; item != nil {
+		if id != "" && id != item.ID || item.Role != "" && item.Role != "assistant" {
+			return errTurn
+		}
+		id = item.ID
+		o.done = e.Type == "response.output_item.done"
+		if o.done && item.Status != "" && item.Status != "completed" ||
+			!o.done && item.Status != "" && item.Status != "in_progress" {
+			return errTurn
+		}
+		if kind == "message" {
+			if o.phase != "" && o.phase != item.Phase || o.done && item.Role != "assistant" {
+				return errTurn
+			}
+			o.phase = item.Phase
+			if o.done {
+				o.content = item.Content
+			}
+		}
+	}
+	if id != "" {
+		if o.id != "" && o.id != id {
+			return errTurn
+		}
+		o.id = id
+	}
+	return nil
+}
+
+func (s *stream) matchesOutput(index int, item outputItem) bool {
+	o := s.observed[index]
+	if o == nil {
+		return true
+	}
+	delete(s.observed, index)
+	if o.kind != item.Type || o.id != "" && o.id != item.ID {
+		return false
+	}
+	if o.kind == "message" && (o.done || o.phase != "") && o.phase != item.Phase {
+		return false
+	}
+	return o.kind != "message" || !o.done || slices.Equal(o.content, item.Content)
 }
 
 func (s *stream) identify(itemID string, index *int) bool {
@@ -214,6 +292,7 @@ func (s *stream) matchCall(item outputItem, idx *int, done bool) bool {
 	}
 	if item.Name != "shell" || item.Namespace != namespace || item.Async ||
 		item.Caller != nil && item.Caller.Type != "direct" || !safeID.MatchString(item.CallID) ||
+		done && s.itemID != "" && s.itemID != item.ID ||
 		s.callID != "" && s.callID != item.CallID || !s.identify(item.ID, idx) {
 		return false
 	}
@@ -240,6 +319,9 @@ func (s *stream) consume(e *event) error {
 		if e.Item == nil {
 			return errors.New("invalid_item_event")
 		}
+		if err := s.observe(e, e.Item.Type); err != nil {
+			return err
+		}
 		switch e.Item.Type {
 		case "function_call":
 			done := e.Type == "response.output_item.done"
@@ -248,9 +330,6 @@ func (s *stream) consume(e *event) error {
 			}
 			s.itemDone = done
 		case "reasoning", "message":
-			if e.Item.Role != "" && e.Item.Role != "assistant" {
-				return errTurn
-			}
 		default:
 			return errTurn
 		}
@@ -269,13 +348,14 @@ func (s *stream) consume(e *event) error {
 		}
 		s.deltaDone = true
 	case "response.created", "response.in_progress", "response.queued", "response.completed",
-		"response.compaction.compacting",
-		"response.content_part.added", "response.content_part.done", "response.output_text.delta",
-		"response.output_text.done", "response.output_text.annotation.added",
-		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+		"response.compaction.compacting":
+	case "response.content_part.added", "response.content_part.done", "response.output_text.delta",
+		"response.output_text.done", "response.output_text.annotation.added":
+		return s.observe(e, "message")
+	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
 		"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
 		"response.reasoning_text.delta", "response.reasoning_text.done":
-		// The terminal event carries the full content. Do not render deltas.
+		return s.observe(e, "reasoning")
 	case "response.metadata", "codex.rate_limits", "codex.response.metadata":
 		// Informational subscription events have no authority over the
 		// local meter, model binding, history or tool admission.

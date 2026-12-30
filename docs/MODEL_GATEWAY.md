@@ -102,8 +102,10 @@ the task deadline, byte limits, usage meter and last-turn behavior.
 
 Each request sends the required in-memory conversation with `stream=true`
 and `store=false`. For ChatGPT the shell function is namespaced. The gateway
-buffers streamed arguments until `response.completed`. Conflicting IDs,
-multiple tool proposals, malformed input or a broken stream terminate the
+buffers streamed arguments until `response.completed`. The completed output
+must agree with reported item indices, types, IDs and completed messages.
+Wire fields require their exact spelling. An empty final answer, conflicting
+IDs, multiple tool proposals, malformed input or a broken stream terminate the
 task without executing a partial response. No automatic model retry is made.
 
 Every shell proposal must include `script`, `workspace_access` and `timeout_s`.

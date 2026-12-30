@@ -113,8 +113,28 @@ func (g *Gateway) Estimate(p Prompt) int {
 	return (len(data) + 3) / 4
 }
 
-// encoding/json silently accepts duplicate fields, including case aliases
-// when decoding a Go struct. Reject ambiguous frames before interpreting them.
+// Struct decoding in encoding/json uses Unicode simple folding, not just
+// lowercasing. Require the exact spelling of fields we interpret, including
+// when an alias is the only occurrence. Leave provider extensions opaque.
+func fieldAlias(key string) bool {
+	for _, r := range key {
+		if r >= 'A' && r <= 'Z' || r >= utf8.RuneSelf {
+			for _, field := range [...]string{
+				"type", "response", "item", "item_id", "output_index", "delta", "arguments", "name",
+				"id", "status", "error", "output", "usage", "input_tokens", "output_tokens",
+				"role", "phase", "content", "text", "namespace", "call_id", "async", "caller",
+			} {
+				if strings.EqualFold(key, field) {
+					return true
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
+// Reject duplicate keys at every level before interpreting an event.
 func uniqueJSON(data []byte) bool {
 	if !utf8.Valid(data) || !json.Valid(data) {
 		return false
@@ -138,8 +158,9 @@ func uniqueJSON(data []byte) bool {
 				if err != nil {
 					return false
 				}
-				key := strings.ToLower(k.(string))
-				if seen[key] {
+				name := k.(string)
+				key := strings.ToLower(name)
+				if seen[key] || fieldAlias(name) {
 					return false
 				}
 				seen[key] = true
@@ -212,21 +233,23 @@ func parseArguments(raw string) (*Call, error) {
 	return call, nil
 }
 
+type contentPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
 type outputItem struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
-	Status  string `json:"status"`
-	Role    string `json:"role"`
-	Phase   string `json:"phase"`
-	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	Name      string `json:"name"`
-	Namespace string `json:"namespace"`
-	CallID    string `json:"call_id"`
-	Arguments string `json:"arguments"`
-	Async     bool   `json:"async"`
+	Type      string        `json:"type"`
+	ID        string        `json:"id"`
+	Status    string        `json:"status"`
+	Role      string        `json:"role"`
+	Phase     string        `json:"phase"`
+	Content   []contentPart `json:"content"`
+	Name      string        `json:"name"`
+	Namespace string        `json:"namespace"`
+	CallID    string        `json:"call_id"`
+	Arguments string        `json:"arguments"`
+	Async     bool          `json:"async"`
 	Caller    *struct {
 		Type string `json:"type"`
 	} `json:"caller"`
@@ -244,7 +267,7 @@ type response struct {
 }
 
 func (s *stream) complete(r *response) (Turn, error) {
-	if r == nil || r.Status != "completed" || r.Error != nil || len(r.Output) == 0 {
+	if r == nil || r.ID != s.responseID || r.Status != "completed" || r.Error != nil || len(r.Output) == 0 {
 		return Turn{}, errTurn
 	}
 	t := Turn{output: r.Output}
@@ -254,10 +277,15 @@ func (s *stream) complete(r *response) (Turn, error) {
 		}
 		t.Usage = &Usage{InputTokens: *u.Input, OutputTokens: *u.Output}
 	}
+	ids := make(map[string]bool)
 	for idx, data := range r.Output {
 		var item outputItem
-		if json.Unmarshal(data, &item) != nil || item.Status != "" && item.Status != "completed" {
+		if json.Unmarshal(data, &item) != nil || item.Status != "" && item.Status != "completed" ||
+			ids[item.ID] || !s.matchesOutput(idx, item) {
 			return Turn{}, errTurn
+		}
+		if item.ID != "" {
+			ids[item.ID] = true
 		}
 		switch item.Type {
 		case "reasoning": // opaque on replay
@@ -275,6 +303,9 @@ func (s *stream) complete(r *response) (Turn, error) {
 			switch item.Phase {
 			case "", "final_answer":
 				t.Answer = msg.String()
+				if strings.TrimSpace(t.Answer) == "" {
+					return Turn{}, errTurn
+				}
 			case "commentary": // preserve but do not mistake a progress update for a final answer
 			default:
 				return Turn{}, errTurn
@@ -293,7 +324,7 @@ func (s *stream) complete(r *response) (Turn, error) {
 			return Turn{}, errTurn
 		}
 	}
-	if t.Call == nil && (s.hasCall || strings.TrimSpace(t.Answer) == "") {
+	if len(s.observed) != 0 || t.Call == nil && (s.hasCall || t.Answer == "") {
 		return Turn{}, errTurn
 	}
 	return t, nil

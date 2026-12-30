@@ -252,6 +252,37 @@ func TestTaskWithScriptedProvider(t *testing.T) {
 	}
 }
 
+func TestAmbiguousTurnCannotReachShell(t *testing.T) {
+	const call = `{"type":"function_call","name":"shell","call_id":"c","arguments":"{\"script\":\"echo untrusted\",\"timeout_s\":null,\"workspace_access\":null}"}`
+	const done = `{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg","phase":"final_answer","role":"assistant","content":[{"type":"output_text","text":"done"}]}}`
+	for _, conflict := range []string{"item", "status"} {
+		t.Run(conflict, func(t *testing.T) {
+			c := fixture(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				status := `"status":"completed"`
+				if conflict == "item" {
+					fmt.Fprintf(w, "data: %s\n\n", done)
+				} else {
+					status = `"status":"failed","ſtatus":"completed"`
+				}
+				fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{%s,\"output\":[%s]}}\n\n", status, call)
+			}))
+			defer srv.Close()
+			c.Scripts = nil
+			c.Model, c.Endpoint, c.Goal, c.MaxTurns = "trial", srv.URL+"/responses", "fixture", 2
+			c.Credential = func(context.Context) (string, error) { return "synthetic", nil }
+			f := &fakeSession{t: t, output: c.Output}
+			r, err := run(t.Context(), c, f.bind)
+			if err != nil || !f.cleaned || r.Status != agent.Failed || r.Meter.Turns != 1 || r.Attempts != 0 ||
+				r.LastTool != nil || r.CanPublish() || read(t, c.Output, "observations.jsonl") != "" {
+				t.Fatalf("ambiguous turn led to dispatch or publication: %+v, %v", r, err)
+			}
+			absent(t, filepath.Join(c.Output, "result/changes.patch"))
+		})
+	}
+}
+
 func TestRejectedTaskNeverAsksForCredential(t *testing.T) {
 	for _, fault := range []string{"selection", "shell_bytes", "overlap", "storage", "go_release", "symlink"} {
 		t.Run(fault, func(t *testing.T) {

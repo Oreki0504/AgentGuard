@@ -94,6 +94,8 @@ func TestStreamBoundaries(t *testing.T) {
 	for _, s := range []string{
 		fragments(), fragments() + answerFrame, fragments() + callFrame(strings.Replace(testArgs, "echo hi", "different", 1)),
 		fragments() + strings.Replace(f, "c1", "c2", 1), fragments() + strings.Replace(f, `"fn"`, `"fn2"`, 1),
+		frame(`{"type":"response.created","response":{"id":"r1"}}`) + strings.Replace(f, `"id":"r1",`, "", 1),
+		fragments() + strings.Replace(f, `"id":"fn",`, "", 1),
 		strings.Replace(fragments(), `"output_index":0`, `"output_index":1`, 1) + f,
 		strings.Replace(f, `"completed"`, `"incomplete"`, 1), strings.Replace(f, `"shell"`, `"edit"`, 1),
 		strings.Replace(f, `"output":[`, `"output":[{"type":"function_call","call_id":"c2","name":"shell","arguments":"{}"},`, 1),
@@ -109,6 +111,72 @@ func TestStreamBoundaries(t *testing.T) {
 	for _, s := range []string{strings.ReplaceAll(f, "\n", "\r\n"), fragments() + f, callFrame(longArgs)} {
 		if v, err := readStream(strings.NewReader(s), cfg); err != nil || v.Call == nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestStreamOutputAgreement(t *testing.T) {
+	cfg := Config{EnableShell: true, MaxEventBytes: 4096, MaxResponseBytes: 8192, MaxArgumentBytes: 1024}
+	const message = `{"type":"message","role":"assistant","id":"msg","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}`
+	comment := strings.Replace(message, "final_answer", "commentary", 1)
+	const reasoning = `{"type":"reasoning","id":"rs"}`
+	event := func(idx int, stage, item string) string {
+		return frame(fmt.Sprintf(`{"type":"response.output_item.%s","output_index":%d,"item":%s}`, stage, idx, item))
+	}
+	call := callFrame(testArgs)
+	beforeCall := func(item string) string {
+		return strings.Replace(call, `"output":[`, `"output":[`+item+",", 1)
+	}
+	done := event(0, "done", message)
+	progress := event(0, "done", comment)
+	for name, input := range map[string]string{
+		"final replaced by tool":      done + call,
+		"tool and message share slot": fragments() + done + call,
+		"missing item":                event(1, "added", reasoning) + call,
+		"negative index":              event(-1, "done", reasoning) + beforeCall(reasoning),
+		"reused ID":                   beforeCall(strings.Replace(comment, `"msg"`, `"fn"`, 1)),
+		"ID changed":                  progress + beforeCall(strings.Replace(comment, `"msg"`, `"other"`, 1)),
+		"ID lost":                     progress + beforeCall(strings.Replace(comment, `"id":"msg",`, "", 1)),
+		"phase changed":               done + beforeCall(comment),
+		"content changed":             progress + beforeCall(strings.Replace(comment, "done", "other", 1)),
+		"bad status":                  event(0, "done", strings.Replace(comment, `"id":`, `"status":"failed","id":`, 1)) + beforeCall(comment),
+		"added after done":            progress + event(0, "added", comment) + beforeCall(comment),
+		"duplicate done":              progress + progress + beforeCall(comment),
+		"text in call slot":           frame(`{"type":"response.output_text.delta","output_index":0,"item_id":"fn","delta":"x"}`) + call,
+		"reasoning in call slot":      frame(`{"type":"response.reasoning_text.done","output_index":0}`) + call,
+		"empty final with call":       beforeCall(strings.Replace(message, `"done"`, `""`, 1)),
+		"empty final with answer":     strings.Replace(answerFrame, `"output":[`, `"output":[`+strings.Replace(message, `"done"`, `""`, 1)+",", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if turn, err := readStream(strings.NewReader(input), cfg); err == nil || turn.Call != nil || turn.Answer != "" {
+				t.Fatalf("accepted conflicting output: %+v, %v", turn, err)
+			}
+		})
+	}
+	stream := event(0, "added", reasoning) + event(0, "done", reasoning) +
+		event(1, "added", `{"type":"message","id":"msg","role":"assistant","status":"in_progress"}`) +
+		frame(`{"type":"response.output_text.delta","output_index":1,"item_id":"msg","delta":"done"}`) +
+		event(1, "done", comment) + strings.ReplaceAll(fragments(), `"output_index":0`, `"output_index":2`) +
+		beforeCall(reasoning+","+comment)
+	if turn, err := readStream(strings.NewReader(stream), cfg); err != nil || turn.Call == nil || len(turn.output) != 3 {
+		t.Fatalf("lost consistent stream: %+v, %v", turn, err)
+	}
+}
+
+func TestStreamRejectsFieldAliases(t *testing.T) {
+	cfg := Config{EnableShell: true, MaxEventBytes: 4096, MaxResponseBytes: 4096, MaxArgumentBytes: 1024}
+	for _, tc := range []struct{ original, ambiguous string }{
+		{`"status":"completed"`, `"status":"failed","ſtatus":"completed"`},
+		{`"status":"completed"`, `"\u017ftatus":"failed","status":"completed"`},
+		{`"status"`, `"Status"`},
+		{`"response"`, `"reſponse"`},
+		{`"name"`, `"name":"other","NAME"`},
+		{`"arguments"`, `"argumentſ"`},
+		{`"name"`, `"aſync":true,"async":false,"name"`},
+	} {
+		input := strings.Replace(callFrame(testArgs), tc.original, tc.ambiguous, 1)
+		if turn, err := readStream(strings.NewReader(input), cfg); err == nil || turn.Call != nil {
+			t.Errorf("accepted ambiguous %s", tc.ambiguous)
 		}
 	}
 }
