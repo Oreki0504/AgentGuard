@@ -96,14 +96,18 @@ func TestByteCaps(t *testing.T) {
 	c := &bounded{Conn: a, peer: b}
 	c.written.Store(directionBytes - 1)
 	c.read.Store(directionBytes - 1)
-	go func() { b.Write([]byte("x")); b.Read(make([]byte, 1)) }()
+	go func() {
+		b.Write([]byte("x"))
+		b.Read(make([]byte, 1))
+		b.Write([]byte("y"))
+	}()
 	if _, err := c.Read(make([]byte, 2)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, errLimit) {
+	if n, err := c.Read(make([]byte, 1)); n != 0 || !errors.Is(err, errLimit) || c.read.Load() != directionBytes {
 		t.Fatal(err)
 	}
 	if _, err := c.Write([]byte("x")); !errors.Is(err, errLimit) {

@@ -120,9 +120,19 @@ func (c *bounded) active() {
 }
 
 func (c *bounded) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	read := c.read.Load()
 	if read >= directionBytes {
-		return 0, errLimit
+		// Exactly at the limit a clean EOF must still half-close the tunnel.
+		// Probe one byte under the existing deadline, never forward or count it.
+		var extra [1]byte
+		n, err := c.Conn.Read(extra[:])
+		if n > 0 {
+			return 0, errLimit
+		}
+		return 0, err
 	}
 	n, err := c.Conn.Read(p[:min(len(p), int(directionBytes-read))])
 	c.read.Add(int64(n))

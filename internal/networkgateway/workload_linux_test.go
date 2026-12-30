@@ -172,25 +172,78 @@ func TestOneHTTPRequestPerConnectionAndRedirect(t *testing.T) {
 	}
 }
 
+func tcpPair(t *testing.T) (net.Conn, *net.TCPConn) {
+	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	up, err := net.Dial("tcp4", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { up.Close() })
+	server, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	server.SetDeadline(time.Now().Add(4 * time.Second))
+	return up, server.(*net.TCPConn)
+}
+
+func TestConnectByteLimit(t *testing.T) {
+	for _, size := range []int{directionBytes, directionBytes + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			up, server := tcpPair(t)
+			g, events := mockGateway(t, "job")
+			g.dial = func(context.Context, string, string) (net.Conn, error) { return up, nil }
+			e := startEndpoint(t, g, "work")
+			c := activate(t, e, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+			br := bufio.NewReader(c)
+			if resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"}); err != nil || resp.StatusCode != 200 {
+				t.Fatal("CONNECT failed", err)
+			}
+			sent := make(chan error, 1)
+			go func() {
+				_, err := server.Write(make([]byte, size))
+				if err == nil && size == directionBytes {
+					err = server.CloseWrite()
+				}
+				sent <- err
+			}()
+			if n, err := io.Copy(io.Discard, br); n != directionBytes || err != nil {
+				t.Fatalf("forwarded %d bytes: %v", n, err)
+			}
+			if err := <-sent; err != nil {
+				t.Fatal(err)
+			}
+			outcome, out := "byte_limit", int64(0)
+			if size == directionBytes {
+				// Upstream EOF at the inclusive limit must leave the return path open.
+				if _, err := io.WriteString(c, "ack"); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.(*net.UnixConn).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := io.ReadAll(server); string(b) != "ack" || err != nil {
+					t.Fatal("lost reverse traffic", err)
+				}
+				outcome, out = "completed", 3
+			}
+			if ev := nextEvent(t, events); ev.Outcome != outcome || ev.BytesIn != directionBytes || ev.BytesOut != out {
+				t.Fatal("wrong byte limit audit", ev)
+			}
+		})
+	}
+}
+
 func TestConnectHalfClose(t *testing.T) {
 	for _, scenario := range []string{"reply", "timeout", "shutdown"} {
 		t.Run(scenario, func(t *testing.T) {
-			l, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer l.Close()
-			up, err := net.Dial("tcp4", l.Addr().String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer up.Close()
-			server, err := l.Accept()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer server.Close()
-			server.SetDeadline(time.Now().Add(4 * time.Second))
+			up, server := tcpPair(t)
 			g, events := mockGateway(t, "job")
 			g.dial = func(context.Context, string, string) (net.Conn, error) { return up, nil }
 			e := startEndpoint(t, g, "work")
@@ -213,7 +266,7 @@ func TestConnectHalfClose(t *testing.T) {
 				if _, err := io.WriteString(server, reply); err != nil {
 					t.Fatal(err)
 				}
-				if err := server.(*net.TCPConn).CloseWrite(); err != nil {
+				if err := server.CloseWrite(); err != nil {
 					t.Fatal(err)
 				}
 			case "timeout":

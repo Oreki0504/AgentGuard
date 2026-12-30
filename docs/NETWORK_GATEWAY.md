@@ -30,7 +30,8 @@ request. An allowed endpoint can still receive project data or forward
 traffic. CONNECT is opaque. The client must validate TLS certificates.
 
 The relay and CONNECT tunnel forward a clean end of input with a write
-half-close. The other direction can still deliver a response. Transfer
+half-close, including at exactly 4 MiB. The first excess byte is never
+forwarded. The other direction can still deliver a response after EOF. Transfer
 errors, timeouts and cancellation close both directions immediately.
 
 Each Workload has 16 connection slots. Failed attempts also consume
