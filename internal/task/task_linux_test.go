@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Oreki0504/AgentGuard/internal/agent"
@@ -62,6 +63,8 @@ type fakeSession struct {
 	t                *testing.T
 	drained, cleaned bool
 	fail             string
+	timeout          string
+	expire           bool
 	cancel           func()
 	output           string
 }
@@ -80,7 +83,13 @@ func (f *fakeSession) bind(ctx context.Context, b binding) (*session, error) {
 	return &session{scriptLimit: 1234, execute: func(ctx context.Context, req toolgateway.ShellRequest) toolgateway.ToolResult {
 		attempts++
 		res := toolgateway.ToolResult{Decision: toolgateway.Allow, RequestID: fmt.Sprintf("req-%d", attempts), WorkloadID: fmt.Sprintf("work-%d", attempts), Outcome: toolgateway.Succeeded, Execution: &toolgateway.Execution{GuestExited: true}}
-		if attempts == 1 {
+		if f.timeout != "" {
+			if f.expire {
+				<-ctx.Done()
+			}
+			res.Outcome, res.Reason = toolgateway.TimedOut, f.timeout
+			res.Execution = &toolgateway.Execution{TimedOut: true, RuntimeReason: f.timeout}
+		} else if attempts == 1 {
 			res.Execution.ExitCode, res.Execution.Stderr, res.Outcome = 1, "private_test_marker", toolgateway.CommandFailed
 		} else if err := os.WriteFile(path, []byte("after\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -117,6 +126,46 @@ func (f *fakeSession) bind(ctx context.Context, b binding) (*session, error) {
 		}
 		return nil
 	}}, nil
+}
+
+func TestScriptTimeoutStopsSequence(t *testing.T) {
+	for _, tc := range []struct {
+		detail, status, reason string
+		expire                 bool
+		fault                  string
+	}{
+		{"startup_timeout", agent.Failed, "script_timeout", false, ""},
+		{"timeout", agent.Failed, "script_timeout", false, ""},
+		{"drain_timeout", agent.Failed, "script_timeout", false, ""},
+		{"timeout", agent.Timeout, "task_deadline", true, ""},
+		{"timeout", agent.Failed, "cleanup_failed", true, "cleanup"},
+	} {
+		t.Run(tc.detail+"/"+tc.reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := fixture(t)
+				f := &fakeSession{t: t, output: c.Output, timeout: tc.detail, expire: tc.expire, fail: tc.fault}
+				r, err := run(t.Context(), c, f.bind)
+				if tc.fault == "cleanup" {
+					if !errors.Is(err, errCleanup) || r.Cleanup != "failed" {
+						t.Fatal(r, err)
+					}
+				} else if err != nil || r.Cleanup != "complete" {
+					t.Fatal(r, err)
+				}
+				if r.Status != tc.status || r.Reason != tc.reason || !r.HadCommandFailures ||
+					r.Attempts != 1 || r.Meter.ShellCalls != 1 || !f.cleaned {
+					t.Fatalf("script timeout lost: %+v, %v", r, err)
+				}
+				var saved Report
+				if err := json.Unmarshal([]byte(read(t, c.Output, "result/report.json")), &saved); err != nil ||
+					saved.Reason != r.Reason || saved.LastTool == nil || saved.LastTool.Reason != tc.detail ||
+					!strings.Contains(read(t, c.Output, "audit.jsonl"), `"reason":"`+tc.reason+`"`) {
+					t.Fatalf("lost timeout evidence: %+v, %v", saved, err)
+				}
+				absent(t, filepath.Join(c.Output, "result/changes.patch"))
+			})
+		})
+	}
 }
 
 func TestScriptedCleanupAndPublication(t *testing.T) {

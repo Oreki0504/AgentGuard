@@ -246,6 +246,10 @@ func cmdTask(args []string, d deps) int {
 	if report.Candidate != "" {
 		fmt.Fprintf(d.stdout, "Review the unverified result in %q\n", filepath.Join(c.Output, "result"))
 	}
+	return taskExitCode(report, err)
+}
+
+func taskExitCode(report task.Report, err error) int {
 	switch report.Status {
 	case agent.Timeout:
 		return exitTimeout
@@ -254,7 +258,7 @@ func cmdTask(args []string, d deps) int {
 	case agent.BudgetExceeded:
 		return 3
 	case agent.Completed:
-		if len(c.Scripts) > 0 && (report.LastTool == nil || report.LastTool.Outcome != toolgateway.Succeeded) {
+		if report.Mode == "scripts" && (report.LastTool == nil || report.LastTool.Outcome != toolgateway.Succeeded) {
 			return 1
 		}
 		if err == nil {

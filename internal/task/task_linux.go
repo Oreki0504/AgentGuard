@@ -384,6 +384,11 @@ func (r *Report) scripts(ctx context.Context, c Config, start time.Time, execute
 		case toolgateway.Succeeded:
 		case toolgateway.CommandFailed:
 			r.HadCommandFailures = true
+		case toolgateway.TimedOut:
+			// The task deadline, if reached, takes precedence after cleanup.
+			r.HadCommandFailures = true
+			r.fail("script_timeout")
+			return
 		case toolgateway.CleanupFailed:
 			r.fail("cleanup_failed")
 			return

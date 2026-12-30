@@ -7,9 +7,48 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Oreki0504/AgentGuard/internal/agent"
 	"github.com/Oreki0504/AgentGuard/internal/modelgateway"
 	"github.com/Oreki0504/AgentGuard/internal/task"
+	"github.com/Oreki0504/AgentGuard/internal/toolgateway"
 )
+
+func TestTaskTimeoutExitCodes(t *testing.T) {
+	var r task.Report
+	r.Mode = "scripts"
+	r.LastTool = &toolgateway.ToolResult{Outcome: toolgateway.TimedOut}
+	for _, tc := range []struct {
+		status, reason string
+		want           int
+	}{
+		{agent.Failed, "script_timeout", 1},
+		{agent.Failed, "cleanup_failed", 1},
+		{agent.Timeout, "task_deadline", 124},
+		{agent.Canceled, "task_canceled", 130},
+	} {
+		r.Status, r.Reason = tc.status, tc.reason
+		if got := taskExitCode(r, nil); got != tc.want {
+			t.Errorf("%s: exit %d, want %d", tc.reason, got, tc.want)
+		}
+	}
+}
+
+func TestCompletedTaskExitCode(t *testing.T) {
+	var r task.Report
+	r.Status, r.Mode = agent.Completed, "scripts"
+	r.LastTool = &toolgateway.ToolResult{Outcome: toolgateway.CommandFailed, Execution: &toolgateway.Execution{ExitCode: 124}}
+	if got := taskExitCode(r, nil); got != 1 {
+		t.Fatalf("guest exit 124 must be a script failure, got %d", got)
+	}
+	r.Mode = "agent"
+	if got := taskExitCode(r, nil); got != 0 {
+		t.Fatalf("answer after a failed command: exit %d", got)
+	}
+	r.Mode, r.LastTool.Outcome = "scripts", toolgateway.Succeeded
+	if got := taskExitCode(r, nil); got != 0 {
+		t.Fatalf("successful final script: exit %d", got)
+	}
+}
 
 func TestTaskCredentialRoute(t *testing.T) {
 	for _, tc := range []struct{ endpoint, env string }{
